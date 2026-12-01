@@ -2,9 +2,13 @@
 #   docker compose --env-file .env.production \
 #     -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 #
-# - Requires POSTGRES_PASSWORD and APP_JWT_SECRET_KEY (no defaults).
+# - Requires APP_DOMAIN, POSTGRES_PASSWORD, APP_JWT_SECRET_KEY,
+#   APP_METRICS_TOKEN and APP_CORS_ORIGINS (no defaults).
+# - Only the Caddy proxy (ports 80 and 443) is reachable from outside.
+#   The API port is bound to 127.0.0.1 for checks run on the server itself.
 # - Postgres and Redis are NOT published to the host.
 # - Migrations run in the one-shot `migrate` service before the API starts.
+# - Needs Docker Compose 2.24 or newer (!reset and !override).
 
 services:
   api:
@@ -15,11 +19,45 @@ services:
       APP_REDIS_URL: redis://redis:6379/0
       APP_METRICS_TOKEN: ${APP_METRICS_TOKEN:?set APP_METRICS_TOKEN}
       APP_CORS_ORIGINS: ${APP_CORS_ORIGINS:?set APP_CORS_ORIGINS to a JSON list}
+      # Believe the client address headers only when they come from the proxy,
+      # so that each visitor gets their own rate limit.
+      FORWARDED_ALLOW_IPS: ${PROXY_IP:-172.30.57.250}
+    ports: !override
+      - "127.0.0.1:${APP_PORT:-8000}:8000"
     restart: unless-stopped
     read_only: true
     tmpfs:
       - /tmp
     cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+  caddy:
+    image: caddy:2.11.9-alpine
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?set APP_DOMAIN to your domain name}
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+      - "${HTTPS_PORT:-443}:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # Certificates and keys. Keep this volume: re-issuing certificates too
+      # often is rate limited by the certificate authority.
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      default:
+        ipv4_address: ${PROXY_IP:-172.30.57.250}
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
     security_opt:
       - no-new-privileges:true
 
@@ -42,3 +80,14 @@ services:
   redis:
     ports: !reset []
     restart: unless-stopped
+
+networks:
+  default:
+    ipam:
+      config:
+        # Change both if this range is already used on your server.
+        - subnet: ${DOCKER_SUBNET:-172.30.57.0/24}
+
+volumes:
+  caddy_data:
+  caddy_config:

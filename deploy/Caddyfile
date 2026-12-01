@@ -1,0 +1,26 @@
+# Public entry point: HTTPS for APP_DOMAIN, with certificates obtained and
+# renewed automatically. HTTP is redirected to HTTPS.
+# (APP_DOMAIN=localhost uses Caddy's own test certificate authority.)
+
+{$APP_DOMAIN} {
+	header Strict-Transport-Security "max-age=31536000"
+
+	# Metrics are never served to the public. Monitoring reaches the api
+	# container directly on the private network, with APP_METRICS_TOKEN.
+	@metrics path /metrics /metrics/*
+	respond @metrics 404
+
+	# A backstop above the app's own limit (11 MiB), so that the app normally
+	# answers first. Note: Caddy's "MB" is 1,000,000 bytes, "MiB" 1,048,576.
+	request_body {
+		max_size 12MiB
+	}
+	handle_errors 413 {
+		header Content-Type application/json
+		respond `{"detail":"Request is too large."}` 413
+	}
+
+	# Caddy discards X-Forwarded-For sent by clients and sets the real address.
+	# Streamed answers (text/event-stream) are flushed immediately by default.
+	reverse_proxy api:8000
+}

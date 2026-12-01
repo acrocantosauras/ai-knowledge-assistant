@@ -15,6 +15,24 @@ services:
       APP_LLM_PROVIDER: ${APP_LLM_PROVIDER:-mock}
       APP_CORS_ORIGINS: ${APP_CORS_ORIGINS:-["http://localhost:3000","http://localhost:5173"]}
       APP_REDIS_URL: ${APP_REDIS_URL:-redis://redis:6379/0}
+      # No value: passed through only if you set it, otherwise the
+      # application's own default applies.
+      APP_ACCESS_TOKEN_EXPIRE_MINUTES:
+      APP_LLM_MODEL:
+      APP_LLM_TEMPERATURE:
+      APP_LLM_MAX_TOKENS:
+      APP_LLM_TIMEOUT:
+      APP_EMBEDDING_MODEL:
+      APP_EMBEDDING_DIMENSION:
+      APP_CHUNK_SIZE:
+      APP_CHUNK_OVERLAP:
+      APP_MAX_EXTRACTED_CHARS:
+      APP_MAX_CHUNKS_PER_DOCUMENT:
+      APP_RATE_LIMIT_DEFAULT:
+      APP_RATE_LIMIT_AUTH:
+      APP_RATE_LIMIT_UPLOAD:
+      APP_RATE_LIMIT_RAG:
+      APP_RATE_LIMIT_QA:
     ports:
       - "${APP_PORT:-8000}:8000"
     depends_on:
