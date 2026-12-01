@@ -32,6 +32,8 @@ services:
       APP_CORS_ORIGINS: ${APP_CORS_ORIGINS:?set APP_CORS_ORIGINS to a JSON list}
 
   postgres:
+    # Leave DETAIL lines (which quote row values) out of the database log.
+    command: ["postgres", "-c", "log_error_verbosity=terse"]
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
     ports: !reset []

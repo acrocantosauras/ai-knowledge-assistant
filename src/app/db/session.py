@@ -19,6 +19,8 @@ def get_database_url() -> str:
 async_engine = create_async_engine(
     get_database_url(),
     echo=settings.database_echo,
+    # Keep query values (document text, emails, hashes) out of errors and logs.
+    hide_parameters=True,
     pool_pre_ping=True,
     poolclass=NullPool,
 )

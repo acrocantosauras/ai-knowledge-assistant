@@ -86,7 +86,7 @@ async def check_redis_health() -> dict[str, Any]:
 
     Returns:
         {"status": "ok", "latency_ms": float} on success
-        {"status": "error", "error": str} on failure
+        {"status": "error", "error": exception type name} on failure
         {"status": "skipped"} if Redis is not configured
     """
     if not is_redis_configured():
@@ -104,4 +104,5 @@ async def check_redis_health() -> dict[str, Any]:
         latency_ms = (time.monotonic() - start) * 1000
         return {"status": "ok", "latency_ms": round(latency_ms, 2)}
     except Exception as exc:  # noqa: BLE001
-        return {"status": "error", "error": str(exc)}
+        # Type only: messages can include the connection URL and its password.
+        return {"status": "error", "error": type(exc).__name__}

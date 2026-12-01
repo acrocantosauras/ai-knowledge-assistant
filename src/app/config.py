@@ -82,6 +82,8 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         env_prefix="APP_",
         extra="ignore",
+        # A startup validation error must not print secrets into the logs.
+        hide_input_in_errors=True,
     )
 
     @model_validator(mode="after")
