@@ -10,7 +10,6 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.db.models.conversation import Conversation
 from app.db.models.message import Message
-from app.services.llm import get_llm_provider
 
 
 async def create_conversation(
@@ -25,7 +24,7 @@ async def create_conversation(
     If title is not provided but first_message is, generate a title from the message.
     """
     if title is None and first_message is not None:
-        title = await generate_conversation_title(first_message)
+        title = generate_conversation_title(first_message)
     elif title is None:
         title = "New Conversation"
 
@@ -175,45 +174,11 @@ async def get_conversation_messages(
     return list(result.scalars().all())
 
 
-async def generate_conversation_title(
-    first_message: str,
-    max_length: int = 50,
-) -> str:
-    """Generate a conversation title from the first message using LLM."""
-    # Try to use LLM for better title generation
-    try:
-        llm = get_llm_provider()
-        prompt = (
-            f"Generate a concise, descriptive title (max {max_length} characters) "
-            f"for a conversation that starts with this message:\n\n"
-            f"{first_message}\n\n"
-            f"Title:"
-        )
-        response = await llm.generate(
-            prompt=prompt,
-            max_tokens=50,
-            temperature=0.3,
-        )
-        title = response.content.strip()
-        # Remove quotes if present
-        title = title.strip("\"'")
-        # Ensure it's not too long
-        if len(title) > max_length:
-            title = title[: max_length - 3] + "..."
-        return title or "New Conversation"
-    except Exception:
-        # Fallback to simple truncation
-        return _generate_simple_title(first_message, max_length)
-
-
-def _generate_simple_title(
-    first_message: str,
-    max_length: int = 50,
-) -> str:
-    """Generate a simple conversation title from the first message (fallback)."""
-    title = first_message.strip()
+def generate_conversation_title(first_message: str, max_length: int = 50) -> str:
+    """Title a conversation from its first question (no AI call, no cost)."""
+    title = " ".join(first_message.split())
     if len(title) > max_length:
-        title = title[: max_length - 3] + "..."
+        title = title[: max_length - 3].rstrip() + "..."
     return title or "New Conversation"
 
 

@@ -9,6 +9,8 @@
 #   COMPOSE="docker compose -p myproj --env-file .env.production \
 #            -f docker-compose.yml -f docker-compose.prod.yml" \
 #   METRICS_TOKEN=... ./scripts/reliability-test.sh [BASE_URL]
+# In production set RELIABILITY_TEST_EMAIL (listed in APP_ALLOWED_EMAILS)
+# and RELIABILITY_TEST_PASSWORD.
 # =============================================================================
 set -uo pipefail
 
@@ -30,8 +32,8 @@ wait_ready() { # $1 = timeout seconds
   return 1
 }
 
-EMAIL="rel-$(date +%s)@test.example.com"
-PASSWORD="Reliab$(date +%s)!"
+EMAIL="${RELIABILITY_TEST_EMAIL:-rel-$(date +%s)@test.example.com}"
+PASSWORD="${RELIABILITY_TEST_PASSWORD:-Reliab$(date +%s)!}"
 curl -s -o /dev/null -X POST "$BASE_URL/api/v1/auth/register" \
   -H 'Content-Type: application/json' \
   -d "{\"email\":\"$EMAIL\",\"password\":\"$PASSWORD\",\"display_name\":\"rel\"}"

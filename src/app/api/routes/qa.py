@@ -18,6 +18,7 @@ from app.schemas.qa import QuestionRequest, QuestionResponse
 from app.schemas.qa import StreamingResponse as StreamingResponseSchema
 from app.services import conversations as conversation_service
 from app.services.qa import ask_question, ask_question_stream
+from app.services.usage import enforce_daily_question_limit
 
 logger = logging.getLogger(__name__)
 
@@ -37,10 +38,11 @@ async def ask_question_endpoint(
     If conversation_id is provided, the Q&A will be saved to that conversation.
     If not provided, a new conversation will be created.
     """
+    await enforce_daily_question_limit(db, current_user.id)
     start_time = time.monotonic()
     conversation_id = data.conversation_id
 
-    # If no conversation provided, create one with LLM-generated title
+    # If no conversation provided, create one titled from the question
     if conversation_id is None:
         conversation = await conversation_service.create_conversation(
             session=db,
@@ -147,6 +149,8 @@ async def ask_question_stream_endpoint(
     - error: Contains error message
     """
 
+    await enforce_daily_question_limit(db, current_user.id)
+
     async def event_generator() -> AsyncGenerator[str, None]:
         conversation_id = data.conversation_id
         saved_conversation_id = None  # set once the client may rely on it
@@ -157,7 +161,7 @@ async def ask_question_stream_endpoint(
         stream_start_time = time.monotonic()
 
         try:
-            # If no conversation provided, create one with LLM-generated title
+            # If no conversation provided, create one titled from the question
             if conversation_id is None:
                 conversation = await conversation_service.create_conversation(
                     session=db,

@@ -129,6 +129,9 @@ jobs:
       POSTGRES_PASSWORD: ci-postgres-password-0123456789
       APP_JWT_SECRET_KEY: ci-jwt-secret-key-0123456789-0123456789-abcdef
       APP_METRICS_TOKEN: ci-metrics-token-0123456789
+      APP_ALLOWED_EMAILS: smoke@test.example.com
+      SMOKE_TEST_EMAIL: smoke@test.example.com
+      SMOKE_TEST_PASSWORD: ci-only-smoke-account-0123456789
       APP_CORS_ORIGINS: '["http://localhost:8000"]'
     steps:
       - uses: actions/checkout@v4

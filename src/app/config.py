@@ -2,7 +2,7 @@ from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from typing import Literal
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PACKAGE_NAME = "ai-knowledge-assistant"
@@ -57,6 +57,12 @@ class Settings(BaseSettings):
 
     # CORS configuration
     cors_origins: list[str] = ["http://localhost:3000", "http://localhost:5173"]
+
+    # Registration: comma-separated email addresses that may sign up. Empty
+    # means open in development/test and CLOSED in staging/production.
+    allowed_emails: str = ""
+    # Questions each user may ask per UTC day (bounds AI provider cost)
+    daily_question_limit: int = Field(default=50, ge=1)
 
     # Rate limiting
     rate_limit_default: str = "60/minute"
@@ -120,6 +126,13 @@ class Settings(BaseSettings):
                     "APP_OPENAI_API_KEY is required when APP_LLM_PROVIDER=openai"
                 )
         return self
+
+    def may_register(self, email: str) -> bool:
+        allowed = {item.strip().lower() for item in self.allowed_emails.split(",")}
+        allowed.discard("")
+        if not allowed:
+            return self.environment in ("development", "test")
+        return email.lower() in allowed
 
     @field_validator("log_level", mode="before")
     @classmethod

@@ -28,6 +28,13 @@ async def register(
     data: RegisterRequest,
     session: AsyncSession = Depends(get_db_session),  # noqa: B008
 ) -> UserResponse:
+    # Checked first, so a refusal reveals nothing about existing accounts.
+    if not get_settings().may_register(data.email):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Registration is by invitation. Ask the administrator.",
+        )
+
     existing_user = await get_user_by_email(session, data.email)
 
     if existing_user is not None:

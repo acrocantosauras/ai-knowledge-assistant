@@ -22,6 +22,7 @@ from app.schemas.rag import (
 )
 from app.services.llm import get_llm_service
 from app.services.rag import search_document_chunks_with_embeddings
+from app.services.usage import enforce_daily_question_limit
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +148,8 @@ async def ask_question(
             detail="Question cannot be empty",
         )
 
+    await enforce_daily_question_limit(db, current_user.id)
+
     # Retrieve relevant chunks using embeddings
     chunks = await search_document_chunks_with_embeddings(
         session=db,
@@ -203,6 +206,7 @@ async def ask_question_stream(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> StreamingResponse:
     """Ask a question using RAG pipeline with streaming response."""
+    await enforce_daily_question_limit(db, current_user.id)
 
     async def event_generator() -> AsyncGenerator[str, None]:
         if not data.question or not data.question.strip():

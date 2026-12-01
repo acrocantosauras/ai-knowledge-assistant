@@ -9,6 +9,9 @@
 #
 # Default BASE_URL is http://localhost:8000
 # Set METRICS_TOKEN=<APP_METRICS_TOKEN> when /metrics is token-protected.
+# In production only allow-listed emails can register: set SMOKE_TEST_EMAIL
+# (listed in APP_ALLOWED_EMAILS) and SMOKE_TEST_PASSWORD. The account is
+# created on the first run and reused afterwards.
 #
 # Requirements: bash, curl, docker compose (for container health checks)
 # =============================================================================
@@ -18,8 +21,8 @@ BASE_URL="${1:-http://localhost:8000}"
 PASS=0
 FAIL=0
 TIMESTAMP=$(date +%s)
-TEST_EMAIL="smoke-${TIMESTAMP}@test.example.com"
-TEST_PASSWORD="SmokeTest${TIMESTAMP}!"
+TEST_EMAIL="${SMOKE_TEST_EMAIL:-smoke-${TIMESTAMP}@test.example.com}"
+TEST_PASSWORD="${SMOKE_TEST_PASSWORD:-SmokeTest${TIMESTAMP}!}"
 TOKEN=""
 DOC_ID=""
 CONV_ID=""
@@ -183,6 +186,8 @@ body=$(echo "$response" | sed '$d')
 
 if [ "$status" = "201" ]; then
   pass "POST /api/v1/auth/register → 201"
+elif [ "$status" = "409" ] && [ -n "${SMOKE_TEST_EMAIL:-}" ]; then
+  pass "POST /api/v1/auth/register → 409 (smoke account already exists)"
 else
   fail "POST /api/v1/auth/register → $status (expected 201)"
 fi
