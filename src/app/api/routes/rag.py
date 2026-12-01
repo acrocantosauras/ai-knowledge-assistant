@@ -59,7 +59,9 @@ def _build_context_from_chunks(
                     if len(chunk.content) > 200
                     else chunk.content
                 ),
-                "score": float(chunk.score) if chunk.score is not None else None,
+                # Retrieval returns plain DocumentChunk rows, which carry no
+                # similarity score; report None, as the search endpoint does.
+                "score": getattr(chunk, "score", None),
             }
         )
     return context_texts, sources

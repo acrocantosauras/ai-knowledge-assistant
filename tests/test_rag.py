@@ -2,9 +2,12 @@
 
 import json
 
+import pytest
 from fastapi.testclient import TestClient
 
+from app.config import get_settings
 from app.main import create_app
+from app.services.rag import EmbeddingService
 
 
 def _register_and_login(
@@ -353,3 +356,78 @@ def test_rag_search_cross_user_isolation() -> None:
     )
     assert resp.status_code == 200
     assert resp.json()["sources"] == []
+
+
+# --- Matching chunks (regression: both endpoints crashed on `chunk.score`) ---
+
+
+@pytest.fixture(params=["text-match", "vector"])
+def retrieval_mode(request, monkeypatch) -> str:
+    """Run a test through each retrieval path.
+
+    "vector" uses a constant stand-in embedder (not OpenAI), so every stored
+    chunk matches the query with similarity 1.0.
+    """
+    if request.param == "vector":
+        dimension = get_settings().embedding_dimension
+
+        async def fake_embeddings(self, texts):
+            return [[1.0] * dimension for _ in texts]
+
+        monkeypatch.setattr(EmbeddingService, "generate_embeddings", fake_embeddings)
+        monkeypatch.setattr(get_settings(), "embedding_provider", "openai")
+    return request.param
+
+
+def _upload_matching_document(client: TestClient, email: str) -> tuple[dict, str]:
+    headers = _auth(_register_and_login(client, email))
+    uploaded = client.post(
+        "/api/v1/documents/upload",
+        files={"file": ("facts.txt", b"The capital of France is Paris.", "text/plain")},
+        headers=headers,
+    )
+    assert uploaded.status_code == 201
+    return headers, uploaded.json()["id"]
+
+
+def _assert_cites(sources: list[dict], document_id: str) -> None:
+    assert [s["document_id"] for s in sources] == [document_id]
+    assert sources[0]["document_title"] == "facts.txt"
+    assert "Paris" in sources[0]["content_preview"]
+
+
+def test_rag_ask_returns_sources_for_a_match(
+    client: TestClient, retrieval_mode: str
+) -> None:
+    headers, document_id = _upload_matching_document(client, "match-ask@example.com")
+
+    response = client.post(
+        "/api/v1/rag/ask", json={"question": "capital of France"}, headers=headers
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["answer"]
+    _assert_cites(response.json()["sources"], document_id)
+
+
+def test_rag_stream_returns_sources_for_a_match(
+    client: TestClient, retrieval_mode: str
+) -> None:
+    headers, document_id = _upload_matching_document(client, "match-sse@example.com")
+
+    response = client.post(
+        "/api/v1/rag/ask/stream",
+        json={"question": "capital of France"},
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    events = [
+        json.loads(line[6:])
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert events[0]["type"] == "sources"
+    _assert_cites(events[0]["sources"], document_id)
+    assert events[-1]["type"] == "answer"
+    assert events[-1]["is_final"] is True
