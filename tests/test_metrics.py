@@ -155,21 +155,28 @@ def test_metrics_labels_include_status() -> None:
 # --- Application metrics integration ---
 
 
+def _counter_value(client: TestClient, name: str) -> float:
+    for line in client.get("/metrics").text.splitlines():
+        if line.startswith(name + " "):
+            return float(line.split()[1])
+    return 0.0
+
+
 def test_document_upload_increments_counter() -> None:
     """Document upload should increment documents_uploaded_total."""
     client = TestClient(create_app())
     token = _register_and_login(client, "metrics-upload@example.com")
+    before = _counter_value(client, "documents_uploaded_total")
 
-    client.post(
+    uploaded = client.post(
         "/api/v1/documents/upload",
         files={"file": ("test.txt", b"content", "text/plain")},
         headers=_auth(token),
     )
 
-    response = client.get("/metrics")
-    body = response.text
-    assert "documents_uploaded_total" in body
-    assert f'user_id="{token[:36]}"' in body or 'user_id="' in body
+    assert uploaded.status_code == 201
+    assert _counter_value(client, "documents_uploaded_total") == before + 1
+    assert "user_id" not in client.get("/metrics").text
 
 
 def test_conversation_create_increments_counter() -> None:
@@ -239,21 +246,23 @@ def test_qa_ask_counter_has_provider_label() -> None:
     assert 'provider="mock"' in body
 
 
-def test_conversation_counter_has_user_id_label() -> None:
-    """conversations_created_total should include a user_id label."""
+def test_conversation_counter_has_no_user_id_label() -> None:
+    """Metrics count conversations without identifying who created them."""
     client = TestClient(create_app())
     token = _register_and_login(client, "metrics-conv-label@example.com")
+    before = _counter_value(client, "conversations_created_total")
 
-    client.post(
+    created = client.post(
         "/api/v1/conversations/",
         json={"title": "Label Test"},
         headers=_auth(token),
     )
 
-    response = client.get("/metrics")
-    body = response.text
-    assert "conversations_created_total" in body
-    assert "user_id=" in body
+    assert created.status_code == 201
+    assert _counter_value(client, "conversations_created_total") == before + 1
+    body = client.get("/metrics").text
+    assert "user_id" not in body
+    assert created.json()["user_id"] not in body
 
 
 def test_metrics_endpoint_no_cardinality_explosion() -> None:

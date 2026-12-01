@@ -3,10 +3,12 @@
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.schemas.common import RequestModel, not_blank
 
 
-class QuestionRequest(BaseModel):
+class QuestionRequest(RequestModel):
     """Request to ask a question."""
 
     question: str = Field(..., min_length=1, max_length=2000)
@@ -18,6 +20,8 @@ class QuestionRequest(BaseModel):
     threshold: float = Field(
         0.7, ge=0.0, le=1.0, description="Similarity threshold for vector search"
     )
+
+    _not_blank = field_validator("question")(not_blank)
 
 
 class QuestionResponse(BaseModel):

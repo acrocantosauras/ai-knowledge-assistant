@@ -90,14 +90,12 @@ HTTP_REQUESTS_IN_FLIGHT = Gauge(
 DOCUMENTS_UPLOADED_TOTAL = Counter(
     "documents_uploaded_total",
     "Total documents uploaded",
-    ["user_id"],
     registry=REGISTRY,
 )
 
 CONVERSATIONS_CREATED_TOTAL = Counter(
     "conversations_created_total",
     "Total conversations created",
-    ["user_id"],
     registry=REGISTRY,
 )
 
@@ -141,26 +139,30 @@ ACTIVE_USERS = Gauge(
 # ---------------------------------------------------------------------------
 
 
-def _normalise_path(request: Request) -> str:
-    """Collapse path parameters into placeholders for low-cardinality labels.
+_KNOWN_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 
-    /api/v1/documents/550e8400-e29b-...  ->  /api/v1/documents/{id}
-    /api/v1/conversations/abc/messages   ->  /api/v1/conversations/{id}/messages
+
+def _endpoint_label(request: Request) -> str:
+    """A label drawn from a fixed set, whatever URLs clients send.
+
+    /api/v1/documents/<anything>  ->  /api/v1/documents/{id}
+    anything matching no route    ->  unmatched
     """
     path = request.url.path
+    if path.startswith("/assets/"):
+        return "/assets/{file}"
+    if request.scope.get("route") is None:
+        return "unmatched"
+    params = request.scope.get("path_params") or {}
+    if "full_path" in params:  # the single-page-app catch-all
+        return "/{full_path}"
     segments = path.split("/")
-    normalised: list[str] = []
-    for seg in segments:
-        if not seg:
-            continue
-        # UUID-like or purely numeric segments are path params
-        if len(seg) > 36 or (seg.count("-") >= 4):
-            normalised.append("{id}")
-        elif seg.isdigit():
-            normalised.append("{id}")
-        else:
-            normalised.append(seg)
-    return "/" + "/".join(normalised)
+    for value in params.values():
+        for index in range(len(segments) - 1, -1, -1):
+            if segments[index] == str(value):
+                segments[index] = "{id}"
+                break
+    return "/".join(segments)
 
 
 class PrometheusMiddleware(BaseHTTPMiddleware):
@@ -184,8 +186,8 @@ class PrometheusMiddleware(BaseHTTPMiddleware):
             raise
         finally:
             elapsed = time.monotonic() - start
-            endpoint = _normalise_path(request)
-            method = request.method
+            endpoint = _endpoint_label(request)
+            method = request.method if request.method in _KNOWN_METHODS else "OTHER"
 
             HTTP_REQUESTS_TOTAL.labels(
                 method=method, endpoint=endpoint, status=str(status_code)

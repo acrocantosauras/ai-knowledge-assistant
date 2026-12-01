@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_current_user, get_db_session
 from app.db.models.user import User
+from app.schemas.common import MAX_STORED_JSON_BYTES, json_size
 from app.schemas.preferences import (
     UserPreferences,
     UserPreferencesResponse,
@@ -43,11 +44,18 @@ async def update_user_preferences_endpoint(
 
     # Merge custom preferences
     if "custom" in update_data and update_data["custom"]:
-        existing_custom = existing_prefs.get("custom", {})
+        # A copy: editing the loaded value in place hides the change from the
+        # ORM, which then saves nothing.
+        existing_custom = dict(existing_prefs.get("custom") or {})
         existing_custom.update(update_data.pop("custom"))
         update_data["custom"] = existing_custom
 
     merged_prefs = {**existing_prefs, **update_data}
+    if json_size(merged_prefs) > MAX_STORED_JSON_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Saved preferences would be too large.",
+        )
 
     user = await update_user_preferences(db, current_user.id, merged_prefs)
     if not user:

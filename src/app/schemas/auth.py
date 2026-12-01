@@ -2,14 +2,16 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
+from app.schemas.common import RequestModel
 
-class RegisterRequest(BaseModel):
+
+class RegisterRequest(RequestModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
     display_name: str | None = Field(default=None, max_length=255)
 
 
-class LoginRequest(BaseModel):
+class LoginRequest(RequestModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
 

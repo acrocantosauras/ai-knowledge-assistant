@@ -1,6 +1,16 @@
 from typing import Annotated
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    status,
+)
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -49,7 +59,7 @@ async def upload_document_endpoint(
 ) -> DocumentUploadResponse:
     """Upload a document."""
     document = await upload_document(db, current_user, file)
-    DOCUMENTS_UPLOADED_TOTAL.labels(user_id=str(current_user.id)).inc()
+    DOCUMENTS_UPLOADED_TOTAL.inc()
     return DocumentUploadResponse.model_validate(document)
 
 
@@ -57,8 +67,8 @@ async def upload_document_endpoint(
 async def list_documents(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
-    limit: int = 50,
-    offset: int = 0,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
 ) -> DocumentListResponse:
     """List all documents for the authenticated user."""
     documents, total = await list_user_documents(db, current_user.id, limit, offset)
@@ -82,7 +92,7 @@ async def list_documents(
 
 @router.get("/{document_id}", response_model=DocumentResponse)
 async def get_user_document(
-    document_id: str,
+    document_id: UUID,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> DocumentResponse:
@@ -93,7 +103,7 @@ async def get_user_document(
             status_code=status.HTTP_404_NOT_FOUND, detail="Document not found"
         )
 
-    chunk_count = await _get_chunk_count(db, document_id)
+    chunk_count = await _get_chunk_count(db, str(document_id))
     doc_dict = document.__dict__.copy()
     doc_dict["chunk_count"] = chunk_count
     doc_dict["content_excerpt"] = document.content_excerpt
@@ -102,7 +112,7 @@ async def get_user_document(
 
 @router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_user_document(
-    document_id: str,
+    document_id: UUID,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> None:

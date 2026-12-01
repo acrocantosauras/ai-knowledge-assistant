@@ -3,12 +3,13 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_current_user, get_db_session
 from app.core.metrics import CONVERSATIONS_CREATED_TOTAL
 from app.db.models.user import User
+from app.schemas.common import MAX_STORED_JSON_BYTES, json_size
 from app.schemas.conversations import (
     ConversationCreate,
     ConversationListResponse,
@@ -41,7 +42,7 @@ async def create_conversation(
         metadata=data.metadata,
     )
     await db.commit()
-    CONVERSATIONS_CREATED_TOTAL.labels(user_id=str(current_user.id)).inc()
+    CONVERSATIONS_CREATED_TOTAL.inc()
     return ConversationResponse(
         id=conversation.id,
         user_id=conversation.user_id,
@@ -58,9 +59,11 @@ async def create_conversation(
 async def list_conversations(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
-    status_filter: str | None = None,
-    limit: int = 50,
-    offset: int = 0,
+    status_filter: Annotated[
+        str | None, Query(max_length=50, pattern=r"^[A-Za-z0-9_-]+$")
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
 ) -> ConversationListResponse:
     """List conversations for the current user."""
     conversations = await conversation_service.list_conversations(
@@ -174,6 +177,13 @@ async def update_conversation(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Conversation not found",
+        )
+
+    if json_size(conversation.conversation_metadata) > MAX_STORED_JSON_BYTES:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Saved metadata would be too large.",
         )
 
     await db.commit()

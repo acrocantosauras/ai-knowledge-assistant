@@ -2,10 +2,12 @@
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.schemas.common import RequestModel, not_blank
 
 
-class RAGSearchRequest(BaseModel):
+class RAGSearchRequest(RequestModel):
     """Request to search document chunks."""
 
     query: str = Field(..., min_length=1, max_length=2000)
@@ -13,6 +15,8 @@ class RAGSearchRequest(BaseModel):
     threshold: float = Field(
         0.7, ge=0.0, le=1.0, description="Similarity threshold for vector search"
     )
+
+    _not_blank = field_validator("query")(not_blank)
 
 
 class RAGSearchResult(BaseModel):
@@ -34,7 +38,7 @@ class RAGSearchResponse(BaseModel):
     total: int
 
 
-class RAGAskRequest(BaseModel):
+class RAGAskRequest(RequestModel):
     """Request to ask a question using RAG."""
 
     question: str = Field(..., min_length=1, max_length=2000)
@@ -42,6 +46,8 @@ class RAGAskRequest(BaseModel):
     threshold: float = Field(
         0.7, ge=0.0, le=1.0, description="Similarity threshold for vector search"
     )
+
+    _not_blank = field_validator("question")(not_blank)
 
 
 class RAGAskResponse(BaseModel):

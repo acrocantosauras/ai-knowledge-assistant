@@ -39,6 +39,22 @@ function handleUnauthorized(): void {
   window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
 }
 
+// `detail` is a string, or for validation errors a list of {loc, msg}.
+async function errorMessage(res: Response, fallback: string): Promise<string> {
+  const body = await res.json().catch(() => ({ detail: res.statusText }));
+  if (Array.isArray(body.detail)) {
+    return body.detail
+      .map((e: { loc?: unknown[]; msg: string }) => {
+        const field = e.loc?.at(-1);
+        return typeof field === "string" && field !== "body"
+          ? `${field}: ${e.msg}`
+          : e.msg;
+      })
+      .join("; ");
+  }
+  return body.detail || `${fallback} (${res.status})`;
+}
+
 function authHeaders(): Record<string, string> {
   const t = getToken();
   return t ? { Authorization: `Bearer ${t}` } : {};
@@ -60,8 +76,7 @@ async function request<T>(
     handleUnauthorized();
   }
   if (!res.ok) {
-    const body = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(body.detail || `Request failed (${res.status})`);
+    throw new Error(await errorMessage(res, "Request failed"));
   }
   if (res.status === 204) return undefined as T;
   return res.json();
@@ -125,8 +140,7 @@ export async function uploadDocument(file: File): Promise<Document> {
     handleUnauthorized();
   }
   if (!res.ok) {
-    const body = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(body.detail || `Upload failed (${res.status})`);
+    throw new Error(await errorMessage(res, "Upload failed"));
   }
   return res.json();
 }
@@ -220,8 +234,7 @@ export async function askQuestionStream(
     handleUnauthorized();
   }
   if (!res.ok) {
-    const body = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(body.detail || `Stream failed (${res.status})`);
+    throw new Error(await errorMessage(res, "Stream failed"));
   }
 
   if (!res.body) {

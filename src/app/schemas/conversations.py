@@ -1,9 +1,12 @@
 """Conversation and message schemas."""
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.schemas.common import RequestModel, small_json
 
 
 # Message schemas
@@ -16,10 +19,15 @@ class MessageBase(BaseModel):
     metadata: dict = Field(default_factory=dict, description="Message metadata")
 
 
-class MessageCreate(MessageBase):
+class MessageCreate(MessageBase, RequestModel):
     """Schema for creating a message."""
 
-    pass
+    # Tighter than MessageBase, which also describes stored messages.
+    role: Literal["user", "assistant"]
+    content: str = Field(..., max_length=20_000)
+    token_count: int | None = Field(None, ge=0, le=1_000_000)
+
+    _small_metadata = field_validator("metadata")(small_json)
 
 
 class MessageResponse(MessageBase):
@@ -43,19 +51,23 @@ class ConversationBase(BaseModel):
     metadata: dict = Field(default_factory=dict, description="Conversation metadata")
 
 
-class ConversationCreate(BaseModel):
+class ConversationCreate(RequestModel):
     """Schema for creating a conversation."""
 
     title: str | None = Field(None, max_length=255)
     metadata: dict = Field(default_factory=dict)
 
+    _small_metadata = field_validator("metadata")(small_json)
 
-class ConversationUpdate(BaseModel):
+
+class ConversationUpdate(RequestModel):
     """Schema for updating a conversation."""
 
     title: str | None = Field(None, max_length=255)
-    status: str | None = Field(None)
+    status: str | None = Field(None, max_length=50)
     metadata: dict | None = Field(None)
+
+    _small_metadata = field_validator("metadata")(small_json)
 
 
 class ConversationResponse(ConversationBase):

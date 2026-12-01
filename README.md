@@ -460,8 +460,8 @@ scrape_configs:
 | `http_requests_total` | Counter | method, endpoint, status | Total HTTP requests |
 | `http_request_duration_seconds` | Histogram | method, endpoint | Request latency |
 | `http_requests_in_flight` | Gauge | — | Requests being processed |
-| `documents_uploaded_total` | Counter | user_id | Documents uploaded |
-| `conversations_created_total` | Counter | user_id | Conversations created |
+| `documents_uploaded_total` | Counter | none | Documents uploaded |
+| `conversations_created_total` | Counter | none | Conversations created |
 | `qa_questions_total` | Counter | provider | QA questions asked |
 | `qa_latency_seconds` | Histogram | provider | QA response latency |
 | `rag_search_total` | Counter | — | RAG search requests |

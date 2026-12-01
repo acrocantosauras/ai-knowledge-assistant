@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -18,6 +19,10 @@ from app.api.routes.qa import router as qa_router
 from app.api.routes.rag import router as rag_router
 from app.api.routes.users import router as users_router
 from app.config import get_settings
+from app.core.http_safety import (
+    BodySizeLimitMiddleware,
+    SecurityHeadersMiddleware,
+)
 from app.core.metrics import PrometheusMiddleware
 from app.core.rate_limit import setup_rate_limiting
 from app.core.redis import (
@@ -130,6 +135,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("Shutdown complete")
 
 
+def _safe_loc(location: tuple) -> list:
+    """Error locations can contain client-chosen keys; keep them encodable."""
+    return [
+        part
+        if isinstance(part, int)
+        else str(part).encode("utf-8", "replace").decode("utf-8")[:100]
+        for part in location
+    ]
+
+
 # ---------------------------------------------------------------------------
 # App factory
 # ---------------------------------------------------------------------------
@@ -149,7 +164,9 @@ def create_app() -> FastAPI:
         openapi_url=None if is_prod else "/openapi.json",
     )
 
-    # Middleware (order matters — first added = outermost)
+    # Middleware: the LAST one added is the outermost. The size limit is
+    # innermost so its refusals are still counted and get CORS headers.
+    app.add_middleware(BodySizeLimitMiddleware)
     setup_rate_limiting(app)
     app.add_middleware(PrometheusMiddleware)
     app.add_middleware(
@@ -159,6 +176,7 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(SecurityHeadersMiddleware)
 
     # Routes
     app.include_router(health_router)
@@ -173,6 +191,23 @@ def create_app() -> FastAPI:
     # Global exception handler — prevents raw stack traces from
     # leaking to API clients for truly unexpected errors.
     _global_logger = logging.getLogger(__name__)
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error_handler(
+        request: Request,
+        exc: RequestValidationError,
+    ) -> JSONResponse:
+        # Say what is wrong and where, without echoing the input (it may hold a
+        # password, or be large or unencodable).
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": [
+                    {"type": e["type"], "loc": _safe_loc(e["loc"]), "msg": e["msg"]}
+                    for e in exc.errors()
+                ]
+            },
+        )
 
     @app.exception_handler(ProviderError)
     async def _provider_error_handler(
