@@ -109,3 +109,16 @@ def test_proxy_size_limit_leaves_room_above_the_app_limit() -> None:
 
     assert proxy_limit >= MAX_UPLOAD_REQUEST_BYTES + 1024**2
     assert "handle_errors 413" in caddyfile  # and its refusal is still readable
+
+
+@pytest.mark.parametrize(
+    "field", sorted(set(Settings.model_fields) - NOT_OPERATOR_SETTINGS)
+)
+def test_readme_documents_every_operator_setting_with_its_default(field) -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    name = f"APP_{field.upper()}"
+    row = re.search(rf"^\| `{name}` \| ([^|]*)\|", readme, re.MULTILINE)
+    assert row, f"{name} is not in the README table"
+    default = Settings.model_fields[field].default
+    if isinstance(default, int | float) or field.startswith("rate_limit"):
+        assert f"`{default}`" in row.group(1), (name, default)

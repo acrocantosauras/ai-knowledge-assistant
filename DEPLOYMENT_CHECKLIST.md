@@ -1,120 +1,114 @@
 # Deployment Checklist
 
-Companion to `DEPLOYMENT_READINESS_SUMMARY.md` (what was verified) and the
-Production Deployment section of `README.md`.
+For one server running Docker Compose with Caddy. See
+`DEPLOYMENT_READINESS_SUMMARY.md` for what has and has not been verified.
+Always use **both** compose files: `docker-compose.yml` alone is a development
+setup that exposes the database.
 
-## 1. Environment variables
+## 1. Before the first deployment
 
-Required in production (compose refuses to start without them; the app also
-refuses to start with insecure values when `APP_ENVIRONMENT=production`):
+- [ ] A Linux server with Docker Engine and Docker Compose 2.24 or newer, plus
+      `git`, `bash` and `curl`
+- [ ] A domain whose DNS A record points at the server
+- [ ] Firewall allows TCP 80 and 443 (UDP 443 for HTTP/3) and your SSH access
+- [ ] An OpenAI project and API key, with a **hard spend limit** set in the
+      OpenAI settings (an alert alone does not stop spending)
+- [ ] Your users know that their document text and questions are sent to OpenAI
+
+## 2. Settings
+
+On the server:
+
+```bash
+cp .env.production.example .env.production
+chmod 600 .env.production
+```
+
+Fill it in with an editor. Do not paste secrets into chats, tickets or Git.
 
 | Variable | Requirement |
 |---|---|
-| `POSTGRES_PASSWORD` | strong, not the dev default (`ai_knowledge_password` is rejected) |
-| `APP_JWT_SECRET_KEY` | >= 32 chars, not the placeholder |
-| `APP_METRICS_TOKEN` | >= 16 chars; Prometheus presents it as a bearer token |
-| `APP_CORS_ORIGINS` | JSON list, e.g. `["https://app.example.com"]`; `*` is rejected |
+| `APP_DOMAIN` | your domain, without `https://` |
+| `APP_CORS_ORIGINS` | JSON list, for example `["https://your-domain"]` |
+| `POSTGRES_PASSWORD` | strong; letters and digits only |
+| `APP_JWT_SECRET_KEY` | at least 32 characters |
+| `APP_METRICS_TOKEN` | at least 16 characters |
+| `APP_ALLOWED_EMAILS` | your users' addresses and a smoke-test address, comma-separated |
+| `APP_DAILY_QUESTION_LIMIT` | questions per user per day (default 50) |
+| `APP_LLM_PROVIDER`, `APP_EMBEDDING_PROVIDER` | `openai` |
+| `APP_OPENAI_API_KEY` | your key |
 
-Optional: `POSTGRES_USER`, `POSTGRES_DB`, `APP_PORT`, `APP_LOG_LEVEL`,
-`APP_RATE_LIMIT_*`, `APP_LLM_PROVIDER` / `APP_EMBEDDING_PROVIDER`
-(`mock` | `openai`), `APP_OPENAI_API_KEY`, `APP_LLM_MODEL`,
-`APP_EMBEDDING_MODEL`, `APP_EMBEDDING_DIMENSION` (must match the model, 1536 for
-`text-embedding-3-small`), `APP_LLM_TIMEOUT`.
-
-## 2. Generate secrets
+Generate each secret separately:
 
 ```bash
-python -c "import secrets; print(secrets.token_urlsafe(64))"   # APP_JWT_SECRET_KEY
-python -c "import secrets; print(secrets.token_hex(24))"       # POSTGRES_PASSWORD
-python -c "import secrets; print(secrets.token_urlsafe(32))"   # APP_METRICS_TOKEN
+python3 -c "import secrets; print(secrets.token_hex(32))"
 ```
 
-Keep `.env.production` out of git (it is ignored). Quote JSON values correctly
-in the file; do **not** `source` the file in a shell (it strips quotes from
-`APP_CORS_ORIGINS` and shell variables override the env file in compose).
+All other settings are optional; the README lists them with their defaults.
+Do not `source` this file in a shell. Keep a copy of it in a secure place off
+the server.
 
 ## 3. Deploy
 
 ```bash
-cp .env.production.example .env.production      # then fill in
 docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.prod.yml config -q
+```
+
+```bash
 docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.prod.yml up -d --build --wait
 ```
 
-Order: `postgres` + `redis` healthy -> `migrate` (alembic upgrade head) exits 0
--> `api` starts. Postgres and Redis are not published on the host.
+Order: PostgreSQL and Redis become healthy, `migrate` runs and exits, then the
+API starts, then Caddy.
 
 ## 4. Verify
 
 ```bash
-curl -fsS http://localhost:8000/health/ready
-METRICS_TOKEN=<token> COMPOSE_PROJECT_NAME=<project> bash scripts/smoke-test.sh http://localhost:8000
-COMPOSE="docker compose -p <project> --env-file .env.production -f docker-compose.yml -f docker-compose.prod.yml" \
-  bash scripts/reliability-test.sh      # restarts containers of that project; use on staging
+curl -fsS http://127.0.0.1:8000/health/ready
 ```
 
-## 5. Reverse proxy, TLS and metrics access
-
-- TLS is **not** terminated by the application. Use nginx/Caddy/a cloud LB
-  (`deploy/nginx.example.conf`), redirect HTTP to HTTPS, set HSTS.
-- `/metrics` must not be internet-reachable: restrict by network in the proxy
-  **and** keep `APP_METRICS_TOKEN` (defence in depth). Prometheus scrapes the
-  private address with the token (`deploy/prometheus.example.yml`).
-- `/health` (liveness) and `/health/ready` (DB + Redis) are unauthenticated and
-  reveal only status.
-- Streaming (`/api/v1/qa/ask/stream`) needs proxy buffering off and a long read
-  timeout (see example config). Set `client_max_body_size` >= 11m.
-- Behind a proxy set `FORWARDED_ALLOW_IPS` (uvicorn) so rate limiting sees real
-  client IPs. API docs (`/docs`) are disabled in production.
-
-## 6. OpenAI configuration (NEEDS CONFIGURATION until you run it)
+On the server, set `METRICS_TOKEN`, `COMPOSE_PROJECT_NAME` (normally the folder
+name), `SMOKE_TEST_EMAIL`, `SMOKE_TEST_PASSWORD` and
+`SMOKE_EXPECT_PROVIDER=openai`, then:
 
 ```bash
-APP_LLM_PROVIDER=openai
-APP_EMBEDDING_PROVIDER=openai
-APP_OPENAI_API_KEY=<key>            # from a secret store, never committed
+bash scripts/smoke-test.sh http://127.0.0.1:8000
 ```
 
-Then, against the running stack: upload a document, `POST /api/v1/rag/search`,
-`POST /api/v1/qa/ask`, and the stream endpoint; confirm sources/citations. Error
-mapping: invalid key -> 502 "misconfigured", rate limit/quota -> 429, timeout ->
-504, other provider failure -> 502; keys are never logged. Switching embedding
-model/dimension requires re-uploading documents.
-
-## 7. Migrations
-
-Automatic via the `migrate` service. Manual run:
+From another computer, with the same account settings:
 
 ```bash
-docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.prod.yml run --rm migrate
+SMOKE_PUBLIC=1 bash scripts/smoke-test.sh https://your-domain
 ```
 
-Migrations are forward-only in this process; take a backup first.
+- [ ] Both runs pass
+- [ ] The site opens in a browser with a valid certificate, on desktop and phone
+- [ ] A real question about a real document gets a correct, cited answer
+- [ ] Someone whose address is not listed cannot register
 
-## 8. Backup, restore and rollback
+`scripts/reliability-test.sh` restarts and stops containers: use it on a test
+copy, not while people are using the app.
 
-Follow [deploy/BACKUP_AND_ROLLBACK.md](deploy/BACKUP_AND_ROLLBACK.md):
-`scripts/backup.sh`, `scripts/restore.sh` and `scripts/rollback.sh`. Keep a
-copy of backups off the server, store `.env.production` separately, and
-never run `docker compose down -v` on a server.
+## 5. HTTPS, metrics and monitoring
 
-## 9. Troubleshooting
+- Caddy obtains and renews certificates; keep the `caddy_data` volume.
+- `/metrics` returns 404 publicly. On the server it needs
+  `Authorization: Bearer <APP_METRICS_TOKEN>`.
+- No uptime monitoring or error tracking is set up by this project. At minimum,
+  point an external uptime check at `https://your-domain/health/ready`, and look
+  at the `api` logs regularly.
+- Check that your Docker host rotates container logs, and watch disk space.
 
-- `migrate` fails: `docker compose logs migrate` (DB credentials, extension permission).
-- `api` restarts immediately: `docker compose logs api` shows the config
-  validation error (secrets are never printed). A `cors_origins` parse error
-  means the JSON list is malformed or unquoted.
-- `/health/ready` is 503: DB or Redis unreachable; liveness stays 200 and the
-  API reconnects automatically when they return.
-- `/metrics` is 401: missing/incorrect bearer token.
-- Docker build slow/fails on pip downloads: network to PyPI; the Dockerfile uses
-  retries/timeouts, re-run the build.
+## 6. Updates, backup and rollback
 
-## 10. Pre-go-live sign-off
+Before each update: back up, then tag the release. See
+[deploy/BACKUP_AND_ROLLBACK.md](deploy/BACKUP_AND_ROLLBACK.md).
 
-- [ ] Secrets generated and stored outside git
-- [ ] Reverse proxy with TLS in place, `/metrics` restricted
-- [ ] Smoke test passes against the real URL
-- [ ] OpenAI path verified with real credentials (if used)
-- [ ] Backup taken and restore tested
-- [x] GitHub Actions workflow green on `main` (verified on `35ae59e`; re-check after each change)
+- [ ] Backups run regularly and are copied off the server
+- [ ] A restore from an off-server copy has been practised
+- [ ] The current release is tagged
+- [ ] CI is green for the commit you deploy
+
+## 7. Troubleshooting
+
+See the Troubleshooting table in the README.

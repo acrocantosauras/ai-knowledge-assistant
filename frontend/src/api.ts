@@ -326,28 +326,3 @@ export async function ragSearch(
     body: JSON.stringify({ query, limit }),
   });
 }
-
-// User preferences
-export interface UserPreferences {
-  default_model?: string | null;
-  default_temperature?: number | null;
-  default_max_tokens?: number | null;
-  default_rag_limit?: number | null;
-  default_rag_threshold?: number | null;
-  theme?: string | null;
-  language?: string | null;
-  custom?: Record<string, unknown> | null;
-}
-
-export async function getPreferences(): Promise<UserPreferences> {
-  return request<UserPreferences>("/users/me/preferences");
-}
-
-export async function updatePreferences(
-  prefs: Partial<UserPreferences>,
-): Promise<UserPreferences> {
-  return request<UserPreferences>("/users/me/preferences", {
-    method: "PATCH",
-    body: JSON.stringify(prefs),
-  });
-}

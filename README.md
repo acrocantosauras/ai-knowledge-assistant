@@ -1,6 +1,10 @@
 # AI Knowledge Assistant
 
-A full-stack RAG (Retrieval-Augmented Generation) application that lets users upload documents, search them semantically, and ask questions powered by an LLM with source citations.
+A full-stack RAG (Retrieval-Augmented Generation) application: users upload documents and ask questions about them, and answers cite their sources.
+
+**Providers matter.** With `openai` providers, search is semantic and answers come from the model. The default `mock` providers are for development: search only finds the exact text of your question inside a document, and answers are placeholders.
+
+Deploying? Start with [DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md). Current verification status and known limitations: [DEPLOYMENT_READINESS_SUMMARY.md](DEPLOYMENT_READINESS_SUMMARY.md).
 
 ## Architecture
 
@@ -18,17 +22,13 @@ A full-stack RAG (Retrieval-Augmented Generation) application that lets users up
 
 ## Features
 
-- **Authentication** — JWT-based registration and login
-- **Document Upload** — PDF, TXT, DOCX with automatic text extraction
-- **Chunking & Embeddings** — Configurable text chunking with pgvector embeddings
-- **RAG Search** — Semantic search over document chunks
-- **Question Answering** — LLM-powered answers grounded in your documents
-- **Conversations** — Persistent chat history with message storage
-- **Source Citations** — Every answer includes source references
-- **User Isolation** — Complete data isolation between users
-- **Rate Limiting** — Configurable per-endpoint rate limits (disabled in tests)
-- **Monitoring** — Prometheus metrics and health probes
-- **Frontend** — React SPA with error boundary, dashboard, documents, chat, and settings
+- **Accounts**: invitation-only registration in production, JWT sessions, Argon2 password hashing
+- **Documents**: PDF, TXT and DOCX; 10 MB per file, 400,000 characters of text, 500 PDF pages
+- **Search and answers**: pgvector similarity search with OpenAI embeddings, source citations, streaming
+- **Chats**: saved history with citations
+- **Limits**: per-user daily question limit, per-IP rate limits, request size limits
+- **Operations**: HTTPS proxy, health checks, protected metrics, backup, restore and rollback scripts
+- **Frontend**: dashboard, documents and chat
 
 ## Tech Stack
 
@@ -79,69 +79,62 @@ cd frontend && npm install && npm run dev
 ### Docker Compose (Development)
 
 ```bash
-# Start everything with Docker
 docker compose up --build
-
-# The app will be available at:
-# - Frontend: http://localhost:3000
-# - Backend API: http://localhost:8000
-# - API docs: http://localhost:8000/docs
-# - PostgreSQL: localhost:5432
-# - Redis: localhost:6379
 ```
+
+The app (API and built frontend) is at http://localhost:8000, with API docs at
+http://localhost:8000/docs. There is no separate frontend container: for a
+frontend with live reload on port 3000, run `npm run dev` in `frontend/`.
+This development setup also publishes PostgreSQL (5432) and Redis (6379) with a
+default password. **Never run it on a server.**
 
 ## Environment Variables
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `APP_ENVIRONMENT` | `development` | `development`, `test`, `staging`, `production` |
-| `APP_DATABASE_URL` | (see .env.example) | PostgreSQL connection URL |
-| `APP_JWT_SECRET_KEY` | — | **Required in production.** Secret key for JWT tokens |
-| `APP_JWT_ALGORITHM` | `HS256` | JWT signing algorithm |
-| `APP_ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | Token expiry time |
-| `APP_EMBEDDING_PROVIDER` | `mock` | `openai`, `local`, or `mock` |
-| `APP_EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model name |
-| `APP_EMBEDDING_DIMENSION` | `1536` | Embedding vector dimension |
-| `APP_OPENAI_API_KEY` | — | OpenAI API key (required if provider=openai) |
-| `APP_CHUNK_SIZE` | `500` | Text chunk size in characters |
-| `APP_CHUNK_OVERLAP` | `100` | Overlap between chunks |
+| `APP_ENVIRONMENT` | `development` | `development`, `test`, `staging`, `production` (set by the production compose file) |
+| `APP_DATABASE_URL` | see `.env.example` | Set by Compose in containers |
+| `APP_REDIS_URL` | empty | Redis for rate limits; set by Compose in containers |
+| `APP_LOG_LEVEL` | `INFO` | Log level |
+| `APP_JWT_SECRET_KEY` | none | Required in production, at least 32 characters |
+| `APP_ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | Sign-in lifetime |
+| `APP_METRICS_TOKEN` | empty | Required in production, at least 16 characters |
+| `APP_CORS_ORIGINS` | localhost:3000 and :5173 | JSON list; `*` is rejected in production |
+| `APP_ALLOWED_EMAILS` | empty | Who may register. Empty: open in development, closed in production |
+| `APP_DAILY_QUESTION_LIMIT` | `50` | Questions per user per UTC day |
 | `APP_LLM_PROVIDER` | `mock` | `openai` or `mock` |
-| `APP_LLM_MODEL` | `gpt-4o-mini` | LLM model name |
-| `APP_LLM_TEMPERATURE` | `0.7` | LLM temperature |
-| `APP_LLM_MAX_TOKENS` | `1024` | Max tokens in LLM response |
-| `APP_CORS_ORIGINS` | `["http://localhost:3000"]` | Allowed CORS origins |
-| `APP_RATE_LIMIT_DEFAULT` | `60/minute` | Global rate limit |
-| `APP_RATE_LIMIT_AUTH` | `10/minute` | Auth endpoint limit |
-| `APP_RATE_LIMIT_UPLOAD` | `20/hour` | Document upload limit |
-| `APP_RATE_LIMIT_RAG` | `30/minute` | RAG search limit |
-| `APP_RATE_LIMIT_QA` | `20/minute` | QA endpoint limit |
-| `APP_REDIS_URL` | — | Redis URL (optional, for distributed rate limiting) |
+| `APP_EMBEDDING_PROVIDER` | `mock` | `openai` or `mock` |
+| `APP_OPENAI_API_KEY` | empty | Required when a provider is `openai` |
+| `APP_LLM_MODEL` | `gpt-4o-mini` | Answer model |
+| `APP_LLM_TEMPERATURE` | `0.7` | Model temperature |
+| `APP_LLM_MAX_TOKENS` | `1024` | Longest answer |
+| `APP_LLM_TIMEOUT` | `60` | Provider timeout in seconds |
+| `APP_EMBEDDING_MODEL` | `text-embedding-3-small` | Changing it means uploading documents again |
+| `APP_EMBEDDING_DIMENSION` | `1536` | Must match the embedding model |
+| `APP_CHUNK_SIZE` | `500` | Characters per text section |
+| `APP_CHUNK_OVERLAP` | `100` | Characters shared by neighbouring sections |
+| `APP_MAX_EXTRACTED_CHARS` | `400000` | Most text per document |
+| `APP_MAX_CHUNKS_PER_DOCUMENT` | `1200` | Most sections per document |
+| `APP_RATE_LIMIT_DEFAULT` | `60/minute` | Per IP, other endpoints |
+| `APP_RATE_LIMIT_AUTH` | `10/minute` | Per IP, register and sign in |
+| `APP_RATE_LIMIT_UPLOAD` | `20/hour` | Per IP, uploads |
+| `APP_RATE_LIMIT_RAG` | `30/minute` | Per IP, `/rag/search` |
+| `APP_RATE_LIMIT_QA` | `20/minute` | Per IP, question endpoints |
+
+Production also uses `APP_DOMAIN` and `POSTGRES_PASSWORD`; see
+`.env.production.example`.
 
 ## Production Deployment
 
-**Architecture:** one `api` container (FastAPI + built React SPA on port 8000), a one-shot `migrate` container (`alembic upgrade head`, must succeed before `api` starts), `postgres` (pgvector 0.8.0 / PG16) and `redis` (7.4.1). Postgres and Redis are not published to the host in production.
+One server running Docker Compose: **Caddy** (HTTPS, the only public service),
+the **api** container (FastAPI and the built frontend), a one-shot **migrate**
+job that must succeed before the API starts, **PostgreSQL** with pgvector and
+**Redis**. The API port is bound to `127.0.0.1` for checks on the server.
 
-**Prerequisites:** Docker Engine 24+ with Compose v2.24+ (for `!reset`), a TLS-terminating reverse proxy in front of port 8000.
-
-**Required variables** (no defaults; compose refuses to start without them): `POSTGRES_PASSWORD`, `APP_JWT_SECRET_KEY` (>= 32 chars), `APP_METRICS_TOKEN` (>= 16 chars), `APP_CORS_ORIGINS` (JSON list, no `*`). With `APP_ENVIRONMENT=production` the app also refuses the default dev DB password or placeholder secret. Interactive docs (`/docs`) are disabled in production. Optional: `APP_LLM_PROVIDER`/`APP_EMBEDDING_PROVIDER` (`mock` or `openai`; `openai` requires `APP_OPENAI_API_KEY`), `APP_REDIS_URL`, rate-limit settings. See `.env.production.example` and the table below.
-
-```powershell
-cp .env.production.example .env.production
-python -c "import secrets; print(secrets.token_urlsafe(64))"   # APP_JWT_SECRET_KEY
-python -c "import secrets; print(secrets.token_hex(24))"       # POSTGRES_PASSWORD
-```
-
-```powershell
-docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.prod.yml up -d --build
-```
-
-Migrations run automatically via the `migrate` service; to run them manually: `docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.prod.yml run --rm migrate`.
-
-**Verify:** `curl localhost:8000/health/ready`, then `METRICS_TOKEN=<token> COMPOSE_PROJECT_NAME=<project> bash scripts/smoke-test.sh http://localhost:8000` (creates and deletes a test user's document).
-
-**Notes:** TLS is not handled by the app; terminate it in a reverse proxy (`deploy/nginx.example.conf`). `/metrics` requires `Authorization: Bearer $APP_METRICS_TOKEN` and should also be network-restricted (`deploy/prometheus.example.yml`). See `DEPLOYMENT_CHECKLIST.md` and `DEPLOYMENT_READINESS_SUMMARY.md` for verified status and known limitations. Rate limiting keys on the client IP; behind a proxy ensure the real IP is forwarded. Back up the `postgres_data` volume (see Backup & Recovery below) and keep `.env.production` out of git.
-
-**Troubleshooting:** `migrate` exits non-zero -> `docker compose logs migrate`; `api` exits at start -> config validation message in `docker compose logs api` (secrets are never logged); `/health/ready` 503 -> database or Redis unreachable.
+Follow [DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md). Backups, restore and
+rollback: [deploy/BACKUP_AND_ROLLBACK.md](deploy/BACKUP_AND_ROLLBACK.md).
+`deploy/nginx.example.conf` is only an alternative for people who replace Caddy;
+do not run both.
 
 ## Database
 
@@ -262,144 +255,28 @@ npm run test        # vitest unit tests
 npm run build       # Production build
 ```
 
-## Production Deployment
-
-### 1. Generate Secrets
-
-```bash
-# Generate a secure JWT secret key
-python -c "import secrets; print(secrets.token_urlsafe(64))"
-
-# Generate a strong database password
-python -c "import secrets; print(secrets.token_urlsafe(32))"
-```
-
-### 2. Create Production Environment File
-
-```bash
-cp .env.production.example .env.production
-# Edit .env.production with your actual values
-```
-
-### 3. Deploy with Docker Compose
-
-```bash
-# Build and start services
-docker compose -f docker-compose.yml -f docker-compose.prod.yml \
-  --env-file .env.production up -d --build
-
-# Run database migrations
-docker compose exec api alembic upgrade head
-
-# Verify health
-curl http://localhost:8000/health
-curl http://localhost:8000/health/ready
-```
-
-### 4. Production Security Configuration
-
-The production environment enforces:
-
-- **JWT secret key** — Must be set and not be the default value
-- **No exposed database ports** — PostgreSQL and Redis are internal-only
-- **Rate limiting** — Configurable per-endpoint limits
-- **CORS** — Restricted to configured origins
-- **File upload limits** — 10 MB max, PDF/TXT/DOCX only
-- **Password hashing** — Argon2 via pwdlib
-- **User isolation** — All queries filtered by user_id
-- **Safe logging** — Credentials redacted from logs
-
-### 5. Health Checks
-
-```bash
-# Liveness — confirms the app process is running
-curl http://localhost:8000/health
-# Response: {"status": "ok", "service": "AI Knowledge Assistant", ...}
-
-# Readiness — confirms DB and Redis connectivity
-curl http://localhost:8000/health/ready
-# Response: {"status": "ok", "checks": {"database": "ok"}, ...}
-```
-
-### 6. Rollback Procedure
-
-Tag each release, then use `bash scripts/rollback.sh <tag>`. Checking out an
-older tag by hand does **not** work after a database migration. See
-[deploy/BACKUP_AND_ROLLBACK.md](deploy/BACKUP_AND_ROLLBACK.md).
-
 ## Deployment Smoke Test
 
-A repeatable end-to-end smoke test verifies the running Docker production stack against all critical workflows.
-
-### Usage
-
-```bash
-# Against the default URL (http://localhost:8000)
-./scripts/smoke-test.sh
-
-# Against a custom URL
-./scripts/smoke-test.sh https://staging.example.com
-```
-
-### What it tests
-
-| # | Check | Endpoint |
-|---|-------|----------|
-| 1 | Container health | `docker compose ps` |
-| 2 | Liveness probe | `GET /health` |
-| 3 | Readiness probe | `GET /health/ready` |
-| 4 | Metrics endpoint | `GET /metrics` |
-| 5 | Frontend root | `GET /` |
-| 6 | SPA routing | `GET /documents` |
-| 7 | Static assets | JS/CSS bundles |
-| 8 | User registration | `POST /api/v1/auth/register` |
-| 9 | Login (JWT) | `POST /api/v1/auth/login` |
-| 10 | Authenticated profile | `GET /api/v1/users/me/profile` |
-| 11 | Document upload | `POST /api/v1/documents/upload` |
-| 12 | Document list | `GET /api/v1/documents/` |
-| 13 | Document get | `GET /api/v1/documents/{id}` |
-| 14 | RAG search | `POST /api/v1/rag/search` |
-| 15 | RAG ask | `POST /api/v1/rag/ask` |
-| 16 | QA ask | `POST /api/v1/qa/ask` |
-| 17 | QA stream | `POST /api/v1/qa/ask/stream` |
-| 18 | Conversations list | `GET /api/v1/conversations/` |
-| 19 | Conversation get | `GET /api/v1/conversations/{id}` |
-| 20 | Preferences get | `GET /api/v1/users/me/preferences` |
-| 21 | Preferences update | `PATCH /api/v1/users/me/preferences` |
-| 22 | Document cleanup | `DELETE /api/v1/documents/{id}` |
-
-### Requirements
-
-- `bash` and `curl`
-- `docker compose` (optional, for container health checks)
-- The application stack must be running and reachable
-
-### Exit codes
-
-- `0` — All checks passed
-- `1` — One or more critical checks failed
-
-### CI/CD integration
+`scripts/smoke-test.sh` signs in, uploads a small document, and requires
+`/rag/search`, both `/rag/ask` endpoints and both `/qa/ask` endpoints to **cite
+that document**, including complete streams and saved citations. It then removes
+what it created. It also checks health, the frontend, metrics and preferences.
 
 ```bash
-# Start the stack
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+# On the server, through the local port (also checks containers and metrics)
+METRICS_TOKEN=... COMPOSE_PROJECT_NAME=... \
+SMOKE_TEST_EMAIL=... SMOKE_TEST_PASSWORD=... SMOKE_EXPECT_PROVIDER=openai \
+  bash scripts/smoke-test.sh http://127.0.0.1:8000
 
-# Wait for health check
-until curl -sf http://localhost:8000/health/ready > /dev/null; do
-  echo "Waiting for API..."
-  sleep 2
-done
-
-# Run smoke test
-./scripts/smoke-test.sh
-SMOKE_EXIT=$?
-
-# Cleanup
-docker compose down
-
-exit $SMOKE_EXIT
+# From anywhere, through the public address
+SMOKE_PUBLIC=1 SMOKE_TEST_EMAIL=... SMOKE_TEST_PASSWORD=... \
+SMOKE_EXPECT_PROVIDER=openai bash scripts/smoke-test.sh https://your-domain
 ```
+
+The smoke account's email must be in `APP_ALLOWED_EMAILS`. Use a dedicated
+account and a password you set yourself. Each run uses 4 questions of its daily
+limit, and with OpenAI it costs a little. Exit code `0` means every check
+passed. Requires `bash` and `curl`.
 
 ## Monitoring
 
@@ -411,11 +288,17 @@ The `/metrics` endpoint exposes Prometheus-compatible metrics:
 # prometheus.yml
 scrape_configs:
   - job_name: ai-knowledge-assistant
-    static_configs:
-      - targets: ["localhost:8000"]
     metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/aika_metrics_token
+    static_configs:
+      - targets: ["api:8000"]  # on the private Docker network
     scrape_interval: 15s
 ```
+
+In production `/metrics` needs `APP_METRICS_TOKEN`, and Caddy answers 404 for it
+on the public address. Prometheus itself is not part of this setup.
 
 **Available metrics:**
 
@@ -435,111 +318,39 @@ Path parameters are normalised to `{id}` for low-cardinality labels.
 
 ## Logging
 
-The application uses Python's standard `logging` module with a configurable level.
+Standard Python logging to the container output, level set by `APP_LOG_LEVEL`.
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `APP_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
-
-### Log format
-
-```
-2025-01-15 10:30:00 | INFO | app.main | Application startup complete
-2025-01-15 10:30:01 | WARNING | app.core.redis | Redis connection check failed: Connection refused
-```
-
-### Security notes
-
-- **Credentials are never logged.** Redis URLs have passwords redacted. Database connection strings are not included in application logs.
-- **Production should use `INFO` or `WARNING`** — `DEBUG` logs may include request bodies and timing details.
-- **Structured `extra` fields** are used for key context (attempt numbers, latency, environment) — grep-friendly.
-
-### Verifying logging in production
+- Logged errors keep the exception type, database error code and file/line
+  frames, and show `[message omitted]` instead of the message, which could quote
+  user data.
+- The OpenAI and HTTP connection libraries never log below `INFO`, so debug
+  logging does not record what is sent to the provider.
+- This does not filter every possible log line. Treat logs as sensitive.
+- No log size limit is configured by this project; check your Docker host's log
+  rotation.
 
 ```bash
-# Check application logs
-docker compose logs api | tail -20
-
-# Verify log level
-docker compose exec api python -c "import logging; print(logging.getLogger().level)"
-
-# Watch for errors
-docker compose logs api -f | grep -i error
+docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.prod.yml logs --tail=100 api
 ```
 
 ## Troubleshooting
 
-### Database connection errors
-- Ensure PostgreSQL is running and accessible
-- Check `APP_DATABASE_URL` in `.env`
-- Run `alembic upgrade head` to create tables
+In production, add `--env-file .env.production -f docker-compose.yml -f docker-compose.prod.yml`
+to every `docker compose` command.
 
-### Authentication errors
-- Ensure `APP_JWT_SECRET_KEY` is set in `.env`
-- Tokens expire after `APP_ACCESS_TOKEN_EXPIRE_MINUTES` (default 30)
+| Symptom | Check |
+|---|---|
+| `migrate` exits with an error | `docker compose ... logs migrate` |
+| `api` keeps restarting | `docker compose ... logs api` shows which setting was rejected (values are not printed). A `cors_origins` error means the JSON list is malformed |
+| HTTPS or certificate errors | `docker compose ... logs caddy`; DNS must point at the server and ports 80 and 443 must be open |
+| `/health/ready` is 503 | PostgreSQL or Redis is unreachable; the API reconnects by itself |
+| Registration refused | The address is not in `APP_ALLOWED_EMAILS` (restart the API after changing it) |
+| "Daily question limit reached" | Resets at midnight UTC; see `APP_DAILY_QUESTION_LIMIT` |
+| Upload refused | PDF, TXT or DOCX; see the size limits under Features |
+| "AI provider is misconfigured" | The OpenAI key or project permissions |
+| "AI provider rate limit reached" | OpenAI rate limit, quota or your hard spend limit |
+| Redis is down | The API keeps working, with per-process rate limits |
+| `Can't locate revision` after checking out old code | Use `scripts/rollback.sh`; see the backup and rollback guide |
 
-### Upload failures
-- Supported formats: PDF, TXT, DOCX
-- Max file size: 10 MB
-- Check that required Python packages are installed (pypdf, python-docx)
-
-### Frontend connection issues
-- Backend must be running on port 8000
-- Check `APP_CORS_ORIGINS` includes your frontend URL
-- Vite dev server proxies `/api` to `localhost:8000` by default
-
-### LLM failures
-- **Missing API key:** Ensure `APP_OPENAI_API_KEY` is set when `APP_LLM_PROVIDER=openai`
-- **OpenAI rate limits:** Check OpenAI usage dashboard; the app returns a safe error without crashing
-- **Timeout:** Default timeout is 60s (`APP_LLM_TIMEOUT`); increase for large prompts
-- **Streaming interruption:** The frontend gracefully handles dropped SSE connections
-- **Mock provider:** Use `APP_LLM_PROVIDER=mock` for development without OpenAI costs
-
-### Redis
-- Redis is optional — used for distributed rate limiting and caching
-- When `APP_REDIS_URL` is empty, in-memory rate limiting is used
-- Check Redis connectivity via `GET /health/ready`
-- If Redis is unavailable, the app continues with in-memory rate limiting (no crash)
-
-### Rate limiting
-- Rate limits are disabled in the test environment (`APP_ENVIRONMENT=test`)
-- Auth endpoints: 10 requests/minute (default)
-- Upload: 20 requests/hour (default)
-- RAG search: 30 requests/minute (default)
-- QA: 20 requests/minute (default)
-- Check limits via the 429 response `retry_after` field
-
-### Production verification commands
-
-```bash
-# Health check
-curl -s http://localhost:8000/health | python -m json.tool
-
-# Readiness check (verifies DB + Redis)
-curl -s http://localhost:8000/health/ready | python -m json.tool
-
-# Metrics
-curl -s http://localhost:8000/metrics | head -20
-
-# Test authentication
-curl -s -X POST http://localhost:8000/api/v1/auth/login \
-  -H 'Content-Type: application/json' \
-  -d '{"email": "test@example.com", "password": "TestPassword123!"}'
-
-# Test document upload
-curl -s -X POST http://localhost:8000/api/v1/documents/upload \
-  -H 'Authorization: Bearer <token>' \
-  -F 'file=@test.txt'
-
-# Test RAG search
-curl -s -X POST http://localhost:8000/api/v1/rag/search \
-  -H 'Authorization: Bearer <token>' \
-  -H 'Content-Type: application/json' \
-  -d '{"query": "test query"}'
-
-# Test QA
-curl -s -X POST http://localhost:8000/api/v1/qa/ask \
-  -H 'Authorization: Bearer <token>' \
-  -H 'Content-Type: application/json' \
-  -d '{"question": "What is this about?"}'
-```
+In development, `APP_JWT_SECRET_KEY` must be set in `.env`, and the Vite dev
+server forwards `/api` to `localhost:8000`.

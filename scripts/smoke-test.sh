@@ -2,22 +2,35 @@
 # =============================================================================
 # Deployment Smoke Test
 # =============================================================================
-# Verifies the running Docker production stack against critical endpoints.
+# Verifies a running deployment through its HTTP API. It signs in, uploads a
+# small document, and requires every retrieval and answer endpoint to CITE it.
+# It then removes the document and the chats it created.
 #
 # Usage:
-#   ./scripts/smoke-test.sh [BASE_URL]
+#   bash scripts/smoke-test.sh [BASE_URL]        (default http://localhost:8000)
 #
-# Default BASE_URL is http://localhost:8000
-# Set METRICS_TOKEN=<APP_METRICS_TOKEN> when /metrics is token-protected.
-# In production only allow-listed emails can register: set SMOKE_TEST_EMAIL
-# (listed in APP_ALLOWED_EMAILS) and SMOKE_TEST_PASSWORD. The account is
-# created on the first run and reused afterwards.
+# Settings (environment variables):
+#   SMOKE_TEST_EMAIL / SMOKE_TEST_PASSWORD
+#       In production only allow-listed emails can register. Put this address in
+#       APP_ALLOWED_EMAILS. The account is created once and then reused. Each
+#       run uses 4 questions of its daily limit.
+#   SMOKE_EXPECT_PROVIDER=openai
+#       Also require real answers from this provider (use after deploying).
+#   SMOKE_PUBLIC=1
+#       BASE_URL is the public HTTPS address: /metrics must NOT be reachable,
+#       HSTS must be set, and local container checks are skipped.
+#   METRICS_TOKEN
+#       APP_METRICS_TOKEN, for checking /metrics on the server-local port.
+#   COMPOSE_PROJECT_NAME / SMOKE_SKIP_CONTAINERS=1
+#       Select, or skip, the container health checks.
 #
-# Requirements: bash, curl, docker compose (for container health checks)
+# Requirements: bash, curl (docker compose only for the container checks)
 # =============================================================================
 set -uo pipefail
 
 BASE_URL="${1:-http://localhost:8000}"
+PUBLIC="${SMOKE_PUBLIC:-}"
+EXPECT_PROVIDER="${SMOKE_EXPECT_PROVIDER:-}"
 PASS=0
 FAIL=0
 TIMESTAMP=$(date +%s)
@@ -25,7 +38,12 @@ TEST_EMAIL="${SMOKE_TEST_EMAIL:-smoke-${TIMESTAMP}@test.example.com}"
 TEST_PASSWORD="${SMOKE_TEST_PASSWORD:-SmokeTest${TIMESTAMP}!}"
 TOKEN=""
 DOC_ID=""
-CONV_ID=""
+CONV_IDS=()
+STATUS=""
+BODY=""
+# The question is a phrase from the document, so that it matches with the mock
+# provider (plain text search) as well as with semantic search.
+PHRASE="The capital of France is Paris"
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -46,18 +64,76 @@ section() {
   echo "━━━ $1 ━━━"
 }
 
-# HTTP request helper: prints status code to stdout
-http_status() {
-  local method="$1" url="$2"
+# request METHOD URL [curl args...]  -> sets STATUS and BODY.
+# A transfer that breaks off part-way counts as a failure (STATUS=000).
+request() {
+  local method="$1" url="$2" output
   shift 2
-  curl -s -o /dev/null -w "%{http_code}" -X "$method" "$url" "$@" 2>/dev/null || echo "000"
+  if output=$(curl -s --max-time 120 -w $'\n%{http_code}' -X "$method" "$url" "$@" 2>/dev/null); then
+    STATUS="${output##*$'\n'}"
+    BODY="${output%$'\n'*}"
+  else
+    STATUS="000"
+    BODY=""
+  fi
 }
 
-# HTTP request helper: prints body\nstatus_code
-http_body() {
-  local method="$1" url="$2"
-  shift 2
-  curl -s -w "\n%{http_code}" -X "$method" "$url" "$@" 2>/dev/null || echo "\n000"
+# has TEXT PATTERN. No pipe: with pipefail, `echo "$big" | grep -q` fails
+# spuriously, because grep exits early and echo is killed by SIGPIPE.
+has() {
+  grep -qE -- "$2" <<<"$1"
+}
+
+# first_value TEXT KEY -> the first string value of KEY in compact or spaced JSON
+first_value() {
+  grep -oE "\"$2\": ?\"[^\"]*\"" <<<"$1" | head -n 1 | sed -E 's/.*: ?"([^"]*)"/\1/'
+}
+
+cites_document() {
+  [ -n "$DOC_ID" ] && has "$1" "\"document_id\": ?\"$DOC_ID\""
+}
+
+# expect STATUS_WANTED LABEL
+expect() {
+  if [ "$STATUS" = "$1" ]; then
+    pass "$2 → $1"
+  else
+    fail "$2 → $STATUS (expected $1)"
+  fi
+}
+
+# expect_cited_answer LABEL: 200, cites the uploaded document, right provider
+expect_cited_answer() {
+  if [ "$STATUS" != "200" ]; then
+    fail "$1 → $STATUS (expected 200)"
+  elif ! cites_document "$BODY"; then
+    fail "$1 → 200 but does not cite the uploaded document"
+  else
+    pass "$1 → 200 and cites the uploaded document"
+  fi
+  if [ -n "$EXPECT_PROVIDER" ]; then
+    if has "$BODY" "\"provider\": ?\"$EXPECT_PROVIDER\""; then
+      pass "$1 provider is $EXPECT_PROVIDER"
+    else
+      fail "$1 provider is not $EXPECT_PROVIDER"
+    fi
+  fi
+}
+
+# expect_cited_stream LABEL: sources citing the document, a final answer event,
+# and no error event
+expect_cited_stream() {
+  if [ "$STATUS" != "200" ]; then
+    fail "$1 → $STATUS (expected a complete 200 stream)"
+  elif has "$BODY" '"type": ?"error"'; then
+    fail "$1 → the stream reported an error"
+  elif ! { has "$BODY" '"type": ?"sources"' && cites_document "$BODY"; }; then
+    fail "$1 → 200 but does not cite the uploaded document"
+  elif ! has "$BODY" '"is_final": ?true'; then
+    fail "$1 → 200 but the answer never finished"
+  else
+    pass "$1 → complete stream citing the uploaded document"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -66,23 +142,24 @@ http_body() {
 
 section "1. Container Health"
 
-if command -v docker &>/dev/null && docker compose ps &>/dev/null 2>&1; then
-  # Check each service
+containers=""
+if [ -z "$PUBLIC${SMOKE_SKIP_CONTAINERS:-}" ] && command -v docker >/dev/null 2>&1; then
+  containers=$(docker compose ps -a --format '{{.Service}} {{.State}} {{.Health}}' 2>/dev/null) || containers=""
+fi
+if [ -z "$containers" ]; then
+  echo "  (container checks skipped: not requested, or no compose project here)"
+else
   for svc in api postgres redis; do
-    if docker compose ps --format json 2>/dev/null | grep -q "\"Name\".*\"$svc\"" 2>/dev/null; then
-      status=$(docker compose ps --format json 2>/dev/null | grep "$svc" | head -1 | grep -o '"Health":"[^"]*"' | cut -d'"' -f4 || echo "unknown")
-      if [ "$status" = "running" ] || [ "$status" = "healthy" ] || [ "$status" = "" ]; then
-        pass "Container '$svc' is running"
-      else
-        fail "Container '$svc' status: $status"
-      fi
-    else
+    line=$(grep -E "^$svc " <<<"$containers" | head -n 1)
+    if [ -z "$line" ]; then
       # Not counted as a pass: the container was not actually observed.
       echo "  (container '$svc' not found in this compose project - skipped; set COMPOSE_PROJECT_NAME)"
+    elif has "$line" "^$svc running" && ! has "$line" "unhealthy"; then
+      pass "Container '$svc' is running"
+    else
+      fail "Container '$svc' status: $line"
     fi
   done
-else
-  echo "  (docker compose not available — skipping container checks)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -91,19 +168,10 @@ fi
 
 section "2. Health Endpoints"
 
-status=$(http_status GET "$BASE_URL/health")
-if [ "$status" = "200" ]; then
-  pass "GET /health → 200"
-else
-  fail "GET /health → $status (expected 200)"
-fi
-
-status=$(http_status GET "$BASE_URL/health/ready")
-if [ "$status" = "200" ]; then
-  pass "GET /health/ready → 200"
-else
-  fail "GET /health/ready → $status (expected 200)"
-fi
+request GET "$BASE_URL/health"
+expect 200 "GET /health"
+request GET "$BASE_URL/health/ready"
+expect 200 "GET /health/ready"
 
 # ---------------------------------------------------------------------------
 # 3. Metrics
@@ -111,29 +179,27 @@ fi
 
 section "3. Metrics"
 
-METRICS_AUTH=()
-if [ -n "${METRICS_TOKEN:-}" ]; then
-  METRICS_AUTH=(-H "Authorization: Bearer $METRICS_TOKEN")
-  status=$(http_status GET "$BASE_URL/metrics")
-  if [ "$status" = "401" ]; then
-    pass "GET /metrics without token -> 401"
+if [ -n "$PUBLIC" ]; then
+  request GET "$BASE_URL/metrics"
+  if [ "$STATUS" = "404" ]; then
+    pass "GET /metrics is hidden from the public address → 404"
   else
-    fail "GET /metrics without token -> $status (expected 401)"
+    fail "GET /metrics must not be public (got $STATUS, expected 404)"
   fi
-fi
-status=$(http_status GET "$BASE_URL/metrics" "${METRICS_AUTH[@]}")
-if [ "$status" = "200" ]; then
-  pass "GET /metrics → 200"
 else
-  fail "GET /metrics → $status (expected 200)"
-fi
-
-# Verify it contains Prometheus format
-body=$(curl -s "${METRICS_AUTH[@]}" "$BASE_URL/metrics" 2>/dev/null)
-if echo "$body" | grep -q "http_requests_total"; then
-  pass "Metrics contain http_requests_total"
-else
-  fail "Metrics missing http_requests_total"
+  METRICS_AUTH=()
+  if [ -n "${METRICS_TOKEN:-}" ]; then
+    METRICS_AUTH=(-H "Authorization: Bearer $METRICS_TOKEN")
+    request GET "$BASE_URL/metrics"
+    expect 401 "GET /metrics without token"
+  fi
+  request GET "$BASE_URL/metrics" ${METRICS_AUTH[@]+"${METRICS_AUTH[@]}"}
+  expect 200 "GET /metrics"
+  if has "$BODY" "http_requests_total"; then
+    pass "Metrics contain http_requests_total"
+  else
+    fail "Metrics missing http_requests_total"
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -142,33 +208,27 @@ fi
 
 section "4. Frontend"
 
-status=$(http_status GET "$BASE_URL/")
-if [ "$status" = "200" ]; then
-  pass "GET / → 200"
-else
-  fail "GET / → $status (expected 200)"
-fi
-
 # SPA route — should serve index.html for client-side routing
-status=$(http_status GET "$BASE_URL/documents")
-if [ "$status" = "200" ]; then
-  pass "GET /documents (SPA route) → 200"
+request GET "$BASE_URL/documents"
+expect 200 "GET /documents (SPA route)"
+request GET "$BASE_URL/"
+expect 200 "GET /"
+
+asset_path=$(grep -oE 'assets/[^"]*\.js' <<<"$BODY" | head -n 1)
+if [ -n "$asset_path" ]; then
+  request GET "$BASE_URL/$asset_path"
+  expect 200 "Static JS asset loads"
 else
-  fail "GET /documents (SPA route) → $status (expected 200)"
+  fail "No JavaScript asset referenced by the page"
 fi
 
-# Static assets
-body=$(curl -s "$BASE_URL/" 2>/dev/null)
-asset_path=$(echo "$body" | grep -o 'assets/[^"]*\.js' | head -1 || true)
-if [ -n "$asset_path" ]; then
-  status=$(http_status GET "$BASE_URL/$asset_path")
-  if [ "$status" = "200" ]; then
-    pass "Static JS asset loads → 200"
+if [ -n "$PUBLIC" ] && [[ "$BASE_URL" == https://* ]]; then
+  headers=$(curl -s --max-time 30 -D - -o /dev/null "$BASE_URL/" 2>/dev/null)
+  if grep -qi '^strict-transport-security:' <<<"$headers"; then
+    pass "HSTS header is set"
   else
-    fail "Static JS asset ($asset_path) → $status (expected 200)"
+    fail "HSTS header is missing"
   fi
-else
-  echo "  (no JS asset found in index.html — skipping asset check)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -177,247 +237,128 @@ fi
 
 section "5. Authentication"
 
-# Register
-response=$(http_body POST "$BASE_URL/api/v1/auth/register" \
+request POST "$BASE_URL/api/v1/auth/register" \
   -H "Content-Type: application/json" \
-  -d "{\"email\":\"$TEST_EMAIL\",\"password\":\"$TEST_PASSWORD\",\"display_name\":\"Smoke Test\"}")
-status=$(echo "$response" | tail -1)
-body=$(echo "$response" | sed '$d')
-
-if [ "$status" = "201" ]; then
-  pass "POST /api/v1/auth/register → 201"
-elif [ "$status" = "409" ] && [ -n "${SMOKE_TEST_EMAIL:-}" ]; then
+  -d "{\"email\":\"$TEST_EMAIL\",\"password\":\"$TEST_PASSWORD\",\"display_name\":\"Smoke Test\"}"
+if [ "$STATUS" = "409" ] && [ -n "${SMOKE_TEST_EMAIL:-}" ]; then
   pass "POST /api/v1/auth/register → 409 (smoke account already exists)"
 else
-  fail "POST /api/v1/auth/register → $status (expected 201)"
+  expect 201 "POST /api/v1/auth/register"
 fi
 
-# Login
-response=$(http_body POST "$BASE_URL/api/v1/auth/login" \
+request POST "$BASE_URL/api/v1/auth/login" \
   -H "Content-Type: application/json" \
-  -d "{\"email\":\"$TEST_EMAIL\",\"password\":\"$TEST_PASSWORD\"}")
-status=$(echo "$response" | tail -1)
-body=$(echo "$response" | sed '$d')
-
-if [ "$status" = "200" ]; then
-  TOKEN=$(echo "$body" | grep -o '"access_token":"[^"]*"' | cut -d'"' -f4)
-  if [ -n "$TOKEN" ]; then
-    pass "POST /api/v1/auth/login → 200 (JWT obtained)"
-  else
-    fail "POST /api/v1/auth/login → 200 but no token in response"
-  fi
+  -d "{\"email\":\"$TEST_EMAIL\",\"password\":\"$TEST_PASSWORD\"}"
+TOKEN=$(first_value "$BODY" access_token)
+if [ "$STATUS" = "200" ] && [ -n "$TOKEN" ]; then
+  pass "POST /api/v1/auth/login → 200 (JWT obtained)"
 else
-  fail "POST /api/v1/auth/login → $status (expected 200)"
+  fail "POST /api/v1/auth/login → $STATUS (expected 200 with a token)"
+  TOKEN=""
 fi
 
-# Profile with token
-if [ -n "$TOKEN" ]; then
-  status=$(http_status GET "$BASE_URL/api/v1/users/me/profile" \
-    -H "Authorization: Bearer $TOKEN")
-  if [ "$status" = "200" ]; then
-    pass "GET /api/v1/users/me/profile → 200"
-  else
-    fail "GET /api/v1/users/me/profile → $status (expected 200)"
-  fi
+AUTH=(-H "Authorization: Bearer $TOKEN")
+JSON=(-H "Content-Type: application/json")
+
+if [ -z "$TOKEN" ]; then
+  fail "No session: the signed-in checks could not run"
 else
-  echo "  (skipping authenticated checks — no token)"
-fi
+  request GET "$BASE_URL/api/v1/users/me/profile" "${AUTH[@]}"
+  expect 200 "GET /api/v1/users/me/profile"
 
-# ---------------------------------------------------------------------------
-# 6. Document Workflow
-# ---------------------------------------------------------------------------
+  # -------------------------------------------------------------------------
+  section "6. Document Workflow"
+  # -------------------------------------------------------------------------
 
-section "6. Document Workflow"
+  # Use a .txt name so the server detects the content type
+  tmpdir=$(mktemp -d)
+  echo "Smoke test document $TIMESTAMP. $PHRASE." >"$tmpdir/smoke.txt"
+  request POST "$BASE_URL/api/v1/documents/upload" "${AUTH[@]}" -F "file=@$tmpdir/smoke.txt"
+  rm -rf "$tmpdir"
+  expect 201 "POST /api/v1/documents/upload"
+  [ "$STATUS" = "201" ] && DOC_ID=$(first_value "$BODY" id)
 
-if [ -n "$TOKEN" ]; then
-  # Upload a small TXT document (use .txt extension so server detects content type)
-  tmpfile=$(mktemp --suffix=.txt)
-  echo "This is a smoke test document. The capital of France is Paris." > "$tmpfile"
-
-  response=$(http_body POST "$BASE_URL/api/v1/documents/upload" \
-    -H "Authorization: Bearer $TOKEN" \
-    -F "file=@$tmpfile")
-  status=$(echo "$response" | tail -1)
-  body=$(echo "$response" | sed '$d')
-
-  rm -f "$tmpfile"
-
-  if [ "$status" = "201" ]; then
-    DOC_ID=$(echo "$body" | grep -o '"id":"[^"]*"' | head -1 | cut -d'"' -f4)
-    pass "POST /api/v1/documents/upload → 201"
-  else
-    fail "POST /api/v1/documents/upload → $status (expected 201)"
-  fi
-
-  # List documents
-  status=$(http_status GET "$BASE_URL/api/v1/documents/" \
-    -H "Authorization: Bearer $TOKEN")
-  if [ "$status" = "200" ]; then
-    pass "GET /api/v1/documents/ → 200"
-  else
-    fail "GET /api/v1/documents/ → $status (expected 200)"
-  fi
-
-  # Get specific document
+  request GET "$BASE_URL/api/v1/documents/" "${AUTH[@]}"
+  expect 200 "GET /api/v1/documents/"
   if [ -n "$DOC_ID" ]; then
-    status=$(http_status GET "$BASE_URL/api/v1/documents/$DOC_ID" \
-      -H "Authorization: Bearer $TOKEN")
-    if [ "$status" = "200" ]; then
-      pass "GET /api/v1/documents/$DOC_ID → 200"
-    else
-      fail "GET /api/v1/documents/$DOC_ID → $status (expected 200)"
-    fi
+    request GET "$BASE_URL/api/v1/documents/$DOC_ID" "${AUTH[@]}"
+    expect 200 "GET /api/v1/documents/$DOC_ID"
   fi
-fi
 
-# ---------------------------------------------------------------------------
-# 7. RAG Workflow
-# ---------------------------------------------------------------------------
+  # -------------------------------------------------------------------------
+  section "7. RAG Workflow"
+  # -------------------------------------------------------------------------
 
-section "7. RAG Workflow"
-
-if [ -n "$TOKEN" ]; then
-  # RAG search
-  response=$(http_body POST "$BASE_URL/api/v1/rag/search" \
-    -H "Authorization: Bearer $TOKEN" \
-    -H "Content-Type: application/json" \
-    -d '{"query":"capital of France","limit":5}')
-  status=$(echo "$response" | tail -1)
-  body=$(echo "$response" | sed '$d')
-
-  if [ "$status" = "200" ]; then
-    pass "POST /api/v1/rag/search → 200"
+  request POST "$BASE_URL/api/v1/rag/search" "${AUTH[@]}" "${JSON[@]}" \
+    -d "{\"query\":\"$PHRASE\",\"limit\":5}"
+  if [ "$STATUS" = "200" ] && cites_document "$BODY"; then
+    pass "POST /api/v1/rag/search → 200 and finds the uploaded document"
   else
-    fail "POST /api/v1/rag/search → $status (expected 200)"
+    fail "POST /api/v1/rag/search → $STATUS, uploaded document not found"
   fi
 
-  # RAG ask
-  response=$(http_body POST "$BASE_URL/api/v1/rag/ask" \
-    -H "Authorization: Bearer $TOKEN" \
-    -H "Content-Type: application/json" \
-    -d '{"question":"What is the capital of France?"}')
-  status=$(echo "$response" | tail -1)
-  body=$(echo "$response" | sed '$d')
+  request POST "$BASE_URL/api/v1/rag/ask" "${AUTH[@]}" "${JSON[@]}" \
+    -d "{\"question\":\"$PHRASE\"}"
+  expect_cited_answer "POST /api/v1/rag/ask"
 
-  if [ "$status" = "200" ]; then
-    pass "POST /api/v1/rag/ask → 200"
-  else
-    fail "POST /api/v1/rag/ask → $status (expected 200)"
-  fi
-fi
+  request POST "$BASE_URL/api/v1/rag/ask/stream" "${AUTH[@]}" "${JSON[@]}" \
+    -d "{\"question\":\"$PHRASE\"}"
+  expect_cited_stream "POST /api/v1/rag/ask/stream"
 
-# ---------------------------------------------------------------------------
-# 8. QA Workflow
-# ---------------------------------------------------------------------------
+  # -------------------------------------------------------------------------
+  section "8. QA Workflow (the chat screen)"
+  # -------------------------------------------------------------------------
 
-section "8. QA Workflow"
+  request POST "$BASE_URL/api/v1/qa/ask" "${AUTH[@]}" "${JSON[@]}" \
+    -d "{\"question\":\"$PHRASE\"}"
+  expect_cited_answer "POST /api/v1/qa/ask"
+  CONV_ID=$(first_value "$BODY" conversation_id)
+  [ -n "$CONV_ID" ] && CONV_IDS+=("$CONV_ID")
 
-if [ -n "$TOKEN" ]; then
-  # Non-streaming QA
-  response=$(http_body POST "$BASE_URL/api/v1/qa/ask" \
-    -H "Authorization: Bearer $TOKEN" \
-    -H "Content-Type: application/json" \
-    -d '{"question":"What is this document about?"}')
-  status=$(echo "$response" | tail -1)
-  body=$(echo "$response" | sed '$d')
+  request POST "$BASE_URL/api/v1/qa/ask/stream" "${AUTH[@]}" "${JSON[@]}" \
+    -d "{\"question\":\"$PHRASE\"}"
+  expect_cited_stream "POST /api/v1/qa/ask/stream"
+  stream_conv=$(first_value "$BODY" conversation_id)
+  [ -n "$stream_conv" ] && CONV_IDS+=("$stream_conv")
 
-  if [ "$status" = "200" ]; then
-    CONV_ID=$(echo "$body" | grep -o '"conversation_id":"[^"]*"' | cut -d'"' -f4)
-    pass "POST /api/v1/qa/ask → 200"
-  else
-    fail "POST /api/v1/qa/ask → $status (expected 200)"
-  fi
+  # -------------------------------------------------------------------------
+  section "9. Conversation Persistence"
+  # -------------------------------------------------------------------------
 
-  # Streaming QA
-  stream_response=$(curl -s -w "\n%{http_code}" -X POST "$BASE_URL/api/v1/qa/ask/stream" \
-    -H "Authorization: Bearer $TOKEN" \
-    -H "Content-Type: application/json" \
-    -d '{"question":"Tell me more about this document."}' 2>/dev/null)
-  stream_status=$(echo "$stream_response" | tail -1)
-  if [ "$stream_status" = "200" ]; then
-    pass "POST /api/v1/qa/ask/stream → 200"
-  else
-    fail "POST /api/v1/qa/ask/stream → $stream_status (expected 200)"
-  fi
-fi
-
-# ---------------------------------------------------------------------------
-# 9. Conversation Persistence
-# ---------------------------------------------------------------------------
-
-section "9. Conversation Persistence"
-
-if [ -n "$TOKEN" ]; then
-  # List conversations
-  response=$(http_body GET "$BASE_URL/api/v1/conversations/" \
-    -H "Authorization: Bearer $TOKEN")
-  status=$(echo "$response" | tail -1)
-  body=$(echo "$response" | sed '$d')
-
-  if [ "$status" = "200" ]; then
-    total=$(echo "$body" | grep -o '"total":[0-9]*' | cut -d: -f2)
-    if [ -n "$total" ] && [ "$total" -gt 0 ] 2>/dev/null; then
-      pass "GET /api/v1/conversations/ → 200 ($total conversations)"
-    else
-      pass "GET /api/v1/conversations/ → 200"
-    fi
-  else
-    fail "GET /api/v1/conversations/ → $status (expected 200)"
-  fi
-
-  # Get conversation with messages (if we have one from QA)
+  request GET "$BASE_URL/api/v1/conversations/" "${AUTH[@]}"
+  expect 200 "GET /api/v1/conversations/"
   if [ -n "$CONV_ID" ]; then
-    status=$(http_status GET "$BASE_URL/api/v1/conversations/$CONV_ID" \
-      -H "Authorization: Bearer $TOKEN")
-    if [ "$status" = "200" ]; then
-      pass "GET /api/v1/conversations/$CONV_ID → 200"
+    request GET "$BASE_URL/api/v1/conversations/$CONV_ID" "${AUTH[@]}"
+    if [ "$STATUS" = "200" ] && cites_document "$BODY"; then
+      pass "GET /api/v1/conversations/$CONV_ID → 200 with saved citations"
     else
-      fail "GET /api/v1/conversations/$CONV_ID → $status (expected 200)"
+      fail "GET /api/v1/conversations/$CONV_ID → $STATUS, saved citations missing"
     fi
-  fi
-fi
-
-# ---------------------------------------------------------------------------
-# 10. Preferences
-# ---------------------------------------------------------------------------
-
-section "10. User Preferences"
-
-if [ -n "$TOKEN" ]; then
-  # Get preferences
-  status=$(http_status GET "$BASE_URL/api/v1/users/me/preferences" \
-    -H "Authorization: Bearer $TOKEN")
-  if [ "$status" = "200" ]; then
-    pass "GET /api/v1/users/me/preferences → 200"
   else
-    fail "GET /api/v1/users/me/preferences → $status (expected 200)"
+    fail "No conversation id was returned by /api/v1/qa/ask"
   fi
 
-  # Update preferences
-  status=$(http_status PATCH "$BASE_URL/api/v1/users/me/preferences" \
-    -H "Authorization: Bearer $TOKEN" \
-    -H "Content-Type: application/json" \
-    -d '{"theme":"dark"}')
-  if [ "$status" = "200" ]; then
-    pass "PATCH /api/v1/users/me/preferences → 200"
-  else
-    fail "PATCH /api/v1/users/me/preferences → $status (expected 200)"
-  fi
-fi
+  # -------------------------------------------------------------------------
+  section "10. User Preferences (API)"
+  # -------------------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# 11. Cleanup
-# ---------------------------------------------------------------------------
+  request GET "$BASE_URL/api/v1/users/me/preferences" "${AUTH[@]}"
+  expect 200 "GET /api/v1/users/me/preferences"
+  request PATCH "$BASE_URL/api/v1/users/me/preferences" "${AUTH[@]}" "${JSON[@]}" \
+    -d '{"theme":"dark"}'
+  expect 200 "PATCH /api/v1/users/me/preferences"
 
-section "11. Cleanup"
+  # -------------------------------------------------------------------------
+  section "11. Cleanup"
+  # -------------------------------------------------------------------------
 
-if [ -n "$TOKEN" ] && [ -n "$DOC_ID" ]; then
-  status=$(http_status DELETE "$BASE_URL/api/v1/documents/$DOC_ID" \
-    -H "Authorization: Bearer $TOKEN")
-  if [ "$status" = "204" ]; then
-    pass "DELETE /api/v1/documents/$DOC_ID → 204"
-  else
-    fail "DELETE /api/v1/documents/$DOC_ID → $status (expected 204)"
+  for id in ${CONV_IDS[@]+"${CONV_IDS[@]}"}; do
+    request DELETE "$BASE_URL/api/v1/conversations/$id" "${AUTH[@]}"
+    expect 204 "DELETE /api/v1/conversations/$id"
+  done
+  if [ -n "$DOC_ID" ]; then
+    request DELETE "$BASE_URL/api/v1/documents/$DOC_ID" "${AUTH[@]}"
+    expect 204 "DELETE /api/v1/documents/$DOC_ID"
   fi
 fi
 

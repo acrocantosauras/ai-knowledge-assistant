@@ -150,13 +150,14 @@ jobs:
         run: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build --wait
       - name: Smoke test
         run: METRICS_TOKEN=$APP_METRICS_TOKEN bash scripts/smoke-test.sh
-      - name: HTTPS proxy (test certificate)
+      - name: Smoke test through HTTPS (test certificate)
         run: |
+          # curl must accept Caddy's local test certificate, only in this step
+          mkdir -p "$RUNNER_TEMP/curl" && echo insecure > "$RUNNER_TEMP/curl/.curlrc"
           for i in $(seq 1 30); do
             curl -fsSk https://localhost/health/ready && break; sleep 2
           done
-          test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost/health)" = 200
-          test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost/metrics)" = 404
+          CURL_HOME="$RUNNER_TEMP/curl" SMOKE_PUBLIC=1 bash scripts/smoke-test.sh https://localhost
           test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost/)" = 308
       - name: Backup and restore
         run: |

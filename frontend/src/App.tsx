@@ -12,7 +12,6 @@ import RegisterPage from "./pages/RegisterPage";
 import DashboardPage from "./pages/DashboardPage";
 import DocumentsPage from "./pages/DocumentsPage";
 import ChatPage from "./pages/ChatPage";
-import PreferencesPage from "./pages/PreferencesPage";
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { loggedIn } = useAuth();
@@ -42,9 +41,6 @@ function NavBar() {
         </Link>
         <Link to="/chat" style={navLink}>
           Chat
-        </Link>
-        <Link to="/preferences" style={navLink}>
-          Settings
         </Link>
       </div>
       <button
@@ -91,14 +87,8 @@ function AppRoutes() {
             </ProtectedRoute>
           }
         />
-        <Route
-          path="/preferences"
-          element={
-            <ProtectedRoute>
-              <PreferencesPage />
-            </ProtectedRoute>
-          }
-        />
+        {/* Settings are hidden until the app uses them; keep old links working. */}
+        <Route path="/preferences" element={<Navigate to="/" replace />} />
       </Routes>
     </>
   );
