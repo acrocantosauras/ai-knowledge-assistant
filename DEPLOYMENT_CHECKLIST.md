@@ -91,19 +91,12 @@ docker compose --env-file .env.production -f docker-compose.yml -f docker-compos
 
 Migrations are forward-only in this process; take a backup first.
 
-## 8. Backup and recovery
+## 8. Backup, restore and rollback
 
-```bash
-docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.prod.yml exec -T postgres \
-  sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' | gzip > backup-$(date +%F).sql.gz
-# restore into an empty database
-gunzip -c backup-YYYY-MM-DD.sql.gz | docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.prod.yml \
-  exec -T postgres sh -c 'psql -U "$POSTGRES_USER" "$POSTGRES_DB"'
-```
-
-Data lives in the `postgres_data` volume; never run `docker compose down -v` on
-production. A restore drill was **not** executed during validation: perform one
-before relying on backups.
+Follow [deploy/BACKUP_AND_ROLLBACK.md](deploy/BACKUP_AND_ROLLBACK.md):
+`scripts/backup.sh`, `scripts/restore.sh` and `scripts/rollback.sh`. Keep a
+copy of backups off the server, store `.env.production` separately, and
+never run `docker compose down -v` on a server.
 
 ## 9. Troubleshooting
 

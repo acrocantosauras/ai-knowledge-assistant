@@ -166,27 +166,8 @@ alembic revision --autogenerate -m "description"
 
 ### Backup & Recovery
 
-PostgreSQL data is persisted in the `postgres_data` Docker volume. To back up the database:
-
-```bash
-# Backup (run from host, not inside container)
-docker compose exec -T postgres pg_dump -U ai_knowledge_user ai_knowledge_assistant > backup_$(date +%Y%m%d_%H%M%S).sql
-
-# Backup with compression
-docker compose exec -T postgres pg_dump -U ai_knowledge_user ai_knowledge_assistant | gzip > backup_$(date +%Y%m%d_%H%M%S).sql.gz
-```
-
-To restore from a backup:
-
-```bash
-# Restore from .sql
-docker compose exec -T postgres psql -U ai_knowledge_user ai_knowledge_assistant < backup.sql
-
-# Restore from .sql.gz
-gunzip -c backup.sql.gz | docker compose exec -T postgres psql -U ai_knowledge_user ai_knowledge_assistant
-```
-
-**Important:** Backup files contain user data and credentials — store them securely and exclude them from version control.
+Use `scripts/backup.sh` and `scripts/restore.sh`. Full steps are in
+[deploy/BACKUP_AND_ROLLBACK.md](deploy/BACKUP_AND_ROLLBACK.md).
 
 ## API Endpoints
 
@@ -342,26 +323,9 @@ curl http://localhost:8000/health/ready
 
 ### 6. Rollback Procedure
 
-```bash
-# Stop the current deployment
-docker compose down
-
-# Check out the previous release tag
-git checkout <previous-tag>
-
-# Rebuild and deploy
-docker compose -f docker-compose.yml -f docker-compose.prod.yml \
-  --env-file .env.production up -d --build
-
-# Run migrations for the previous version if needed
-docker compose exec api alembic upgrade head
-```
-
-**Database rollback:** If a migration needs to be reverted:
-
-```bash
-docker compose exec api alembic downgrade -1
-```
+Tag each release, then use `bash scripts/rollback.sh <tag>`. Checking out an
+older tag by hand does **not** work after a database migration. See
+[deploy/BACKUP_AND_ROLLBACK.md](deploy/BACKUP_AND_ROLLBACK.md).
 
 ## Deployment Smoke Test
 
