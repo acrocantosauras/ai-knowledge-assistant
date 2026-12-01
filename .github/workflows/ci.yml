@@ -19,7 +19,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install ruff
+      # Same Ruff version as the lock file
+      - run: pip install "$(grep -oE '^ruff==[0-9.]+' requirements-dev.lock)"
       - run: ruff check src/ tests/
       - run: ruff format --check src/ tests/
 
@@ -52,7 +53,9 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -e ".[dev]"
+          cache-dependency-path: requirements-dev.lock
+      - run: pip install --require-hashes -r requirements-dev.lock
+      - run: pip install --no-deps -e .
       - run: pytest -v --tb=short
 
   frontend-lint:

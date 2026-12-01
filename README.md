@@ -62,8 +62,9 @@ cp .env.example .env
 python -c "import secrets; print(secrets.token_urlsafe(64))"
 # Paste the output into APP_JWT_SECRET_KEY in .env
 
-# Install Python dependencies
-pip install -e ".[dev]"
+# Install Python dependencies (exact, hash-checked versions)
+pip install --require-hashes -r requirements-dev.lock
+pip install --no-deps -e .
 
 # Run database migrations
 alembic upgrade head
