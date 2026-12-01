@@ -1,10 +1,15 @@
 import {
   createContext,
   useContext,
+  useEffect,
   useState,
   type ReactNode,
 } from "react";
-import { isLoggedIn, logout as apiLogout } from "./api";
+import {
+  isLoggedIn,
+  logout as apiLogout,
+  SESSION_EXPIRED_EVENT,
+} from "./api";
 
 interface AuthCtx {
   loggedIn: boolean;
@@ -20,6 +25,12 @@ const AuthContext = createContext<AuthCtx>({
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [loggedIn, setLoggedIn] = useState(isLoggedIn);
+
+  useEffect(() => {
+    const expire = () => setLoggedIn(false);
+    window.addEventListener(SESSION_EXPIRED_EVENT, expire);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, expire);
+  }, []);
 
   const login = () => setLoggedIn(true);
   const logout = () => {

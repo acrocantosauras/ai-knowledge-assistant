@@ -29,6 +29,16 @@ function getToken(): string | null {
   return localStorage.getItem("token");
 }
 
+export const SESSION_EXPIRED_EVENT = "auth:session-expired";
+
+// Called on any 401. If we were holding a token, the server no longer accepts
+// it: drop it and tell the app. A wrong password has no session to expire.
+function handleUnauthorized(): void {
+  if (!getToken()) return;
+  localStorage.removeItem("token");
+  window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+}
+
 function authHeaders(): Record<string, string> {
   const t = getToken();
   return t ? { Authorization: `Bearer ${t}` } : {};
@@ -47,8 +57,7 @@ async function request<T>(
     },
   });
   if (res.status === 401) {
-    // Token expired or invalid — clear it so the app redirects to login
-    localStorage.removeItem("token");
+    handleUnauthorized();
   }
   if (!res.ok) {
     const body = await res.json().catch(() => ({ detail: res.statusText }));
@@ -113,7 +122,7 @@ export async function uploadDocument(file: File): Promise<Document> {
     body: form,
   });
   if (res.status === 401) {
-    localStorage.removeItem("token");
+    handleUnauthorized();
   }
   if (!res.ok) {
     const body = await res.json().catch(() => ({ detail: res.statusText }));
@@ -175,9 +184,11 @@ export interface StreamEvent {
   provider?: string;
   model?: string;
   error?: string;
+  conversation_id?: string | null;
 }
 
 export interface StreamCallbacks {
+  onConversation?: (id: string) => void;
   onSources?: (sources: Source[]) => void;
   onAnswerChunk?: (content: string, isFinal: boolean) => void;
   onError?: (error: string) => void;
@@ -206,7 +217,7 @@ export async function askQuestionStream(
   });
 
   if (res.status === 401) {
-    localStorage.removeItem("token");
+    handleUnauthorized();
   }
   if (!res.ok) {
     const body = await res.json().catch(() => ({ detail: res.statusText }));
@@ -259,6 +270,10 @@ export async function consumeStream(
         if (!line.startsWith("data: ")) continue;
         try {
           const event: StreamEvent = JSON.parse(line.slice(6));
+
+          if (event.conversation_id) {
+            callbacks.onConversation?.(event.conversation_id);
+          }
 
           if (event.type === "sources" && event.sources) {
             callbacks.onSources?.(event.sources);

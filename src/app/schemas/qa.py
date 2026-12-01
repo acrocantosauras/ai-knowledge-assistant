@@ -43,3 +43,4 @@ class StreamingResponse(BaseModel):
     provider: str | None = None
     model: str | None = None
     error: str | None = None
+    conversation_id: UUID | None = None

@@ -1,4 +1,11 @@
-import { BrowserRouter, Routes, Route, Link, useNavigate } from "react-router-dom";
+import {
+  BrowserRouter,
+  Routes,
+  Route,
+  Link,
+  Navigate,
+  useNavigate,
+} from "react-router-dom";
 import { AuthProvider, useAuth } from "./AuthContext";
 import LoginPage from "./pages/LoginPage";
 import RegisterPage from "./pages/RegisterPage";
@@ -9,10 +16,8 @@ import PreferencesPage from "./pages/PreferencesPage";
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { loggedIn } = useAuth();
-  const navigate = useNavigate();
   if (!loggedIn) {
-    navigate("/login", { replace: true });
-    return null;
+    return <Navigate to="/login" replace />;
   }
   return <>{children}</>;
 }

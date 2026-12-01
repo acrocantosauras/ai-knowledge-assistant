@@ -21,6 +21,17 @@ export default function ChatPage() {
   const [chatError, setChatError] = useState("");
   const messagesEnd = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  // Bumped whenever the user switches chats, so that a stream started in an
+  // earlier view cannot write into the one now on screen.
+  const viewRef = useRef(0);
+
+  const leaveCurrentView = useCallback(() => {
+    viewRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setLoading(false);
+    setStreamingContent("");
+  }, []);
 
   const loadConversations = useCallback(async () => {
     try {
@@ -42,27 +53,30 @@ export default function ChatPage() {
   }, [messages]);
 
   const selectConversation = useCallback(async (id: string) => {
+    leaveCurrentView();
+    const view = viewRef.current;
     setActiveId(id);
     setChatError("");
     try {
       const conv = await getConversation(id);
+      if (viewRef.current !== view) return;
       setMessages(conv.messages);
       setAnswerSources([]);
     } catch (err) {
+      if (viewRef.current !== view) return;
       setChatError(
         err instanceof Error ? err.message : "Failed to load conversation",
       );
       setMessages([]);
     }
-  }, []);
+  }, [leaveCurrentView]);
 
   const handleNew = useCallback(() => {
-    abortControllerRef.current?.abort();
+    leaveCurrentView();
     setActiveId(null);
     setMessages([]);
     setAnswerSources([]);
-    setStreamingContent("");
-  }, []);
+  }, [leaveCurrentView]);
 
   const handleStop = useCallback(() => {
     abortControllerRef.current?.abort();
@@ -84,6 +98,8 @@ export default function ChatPage() {
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
+    const view = viewRef.current;
+    const isCurrentView = () => viewRef.current === view;
 
     const userMsg: Message = {
       id: crypto.randomUUID(),
@@ -108,16 +124,26 @@ export default function ChatPage() {
 
       let finalConversationId = activeId;
       let answerContent = "";
+      let answerMessageSources: Source[] = [];
 
       await consumeStream(reader, {
+        onConversation: (id) => {
+          if (!isCurrentView()) return;
+          finalConversationId = id;
+          setActiveId(id); // follow-ups stay in this conversation
+        },
         onSources: (sources) => {
+          if (!isCurrentView()) return;
+          answerMessageSources = sources;
           setAnswerSources(sources);
         },
         onAnswerChunk: (content) => {
+          if (!isCurrentView()) return;
           answerContent += content;
           setStreamingContent(answerContent);
         },
         onError: (error) => {
+          if (!isCurrentView()) return;
           setStreamingContent("");
           const errorMsg: Message = {
             id: crypto.randomUUID(),
@@ -133,6 +159,8 @@ export default function ChatPage() {
           setMessages((prev) => [...prev, errorMsg]);
         },
         onDone: () => {
+          loadConversations();
+          if (!isCurrentView()) return;
           // Convert streamed content to a final message
           if (answerContent) {
             const assistantMsg: Message = {
@@ -142,7 +170,9 @@ export default function ChatPage() {
               role: "assistant",
               content: answerContent,
               token_count: null,
-              metadata: {},
+              metadata: answerMessageSources.length
+                ? { sources: answerMessageSources }
+                : {},
               created_at: new Date().toISOString(),
               updated_at: new Date().toISOString(),
             };
@@ -150,10 +180,10 @@ export default function ChatPage() {
           }
           setStreamingContent("");
           setLoading(false);
-          loadConversations();
         },
       });
     } catch (err) {
+      if (!isCurrentView()) return;
       if (err instanceof DOMException && err.name === "AbortError") {
         // Request was cancelled
         setStreamingContent("");

@@ -149,6 +149,7 @@ async def ask_question_stream_endpoint(
 
     async def event_generator() -> AsyncGenerator[str, None]:
         conversation_id = data.conversation_id
+        saved_conversation_id = None  # set once the client may rely on it
         question_message = None
         answer_message = None
         full_answer = ""
@@ -196,6 +197,11 @@ async def ask_question_stream_endpoint(
                 yield f"data: {error_data.model_dump_json()}\n\n"
                 return
 
+            # Commit before answering: the client is told this conversation id,
+            # so it must still exist if the answer fails or is stopped.
+            await db.commit()
+            saved_conversation_id = conversation_id
+
             # Stream the answer
             async for chunk in ask_question_stream(
                 session=db,
@@ -205,7 +211,9 @@ async def ask_question_stream_endpoint(
                 threshold=data.threshold,
             ):
                 # Yield the chunk as SSE
-                chunk_data = StreamingResponseSchema(**chunk)
+                chunk_data = StreamingResponseSchema(
+                    **chunk, conversation_id=saved_conversation_id
+                )
                 yield f"data: {chunk_data.model_dump_json()}\n\n"
 
                 if chunk.get("type") == "sources":
@@ -249,6 +257,7 @@ async def ask_question_stream_endpoint(
             error_data = StreamingResponseSchema(
                 type="error",
                 error="An internal error occurred. Please try again.",
+                conversation_id=saved_conversation_id,
             )
             yield f"data: {error_data.model_dump_json()}\n\n"
 
