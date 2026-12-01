@@ -44,6 +44,10 @@ class Settings(BaseSettings):
     chunk_size: int = 500
     chunk_overlap: int = 100
 
+    # Per-document ingestion caps (bound memory, time and embedding cost)
+    max_extracted_chars: int = 400_000
+    max_chunks_per_document: int = 1_200
+
     # LLM configuration
     llm_provider: Literal["openai", "mock"] = "mock"
     llm_model: str = "gpt-4o-mini"

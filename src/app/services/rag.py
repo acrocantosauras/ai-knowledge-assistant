@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from dataclasses import dataclass
 from typing import Any
@@ -13,6 +14,10 @@ from app.db.models.chunk_embedding import ChunkEmbedding
 from app.db.models.document import Document
 from app.db.models.document_chunk import DocumentChunk
 from app.services.provider_errors import ProviderError, translate_openai_error
+
+# Chunks embedded and written per step. Keeps each provider request well within
+# OpenAI's per-request limits and lets other requests run between steps.
+EMBEDDING_BATCH_SIZE = 100
 
 
 @dataclass(slots=True)
@@ -51,6 +56,7 @@ async def create_document_chunks(
     text: str,
     config: ChunkingConfig | None = None,
 ) -> list[DocumentChunk]:
+    """Add the document's chunks to the session. The caller commits."""
     chunk_config = config or ChunkingConfig()
     chunks = chunk_text(text, chunk_config.chunk_size, chunk_config.overlap)
     created: list[DocumentChunk] = []
@@ -69,9 +75,7 @@ async def create_document_chunks(
         )
         session.add(item)
         created.append(item)
-    await session.commit()
-    for item in created:
-        await session.refresh(item)
+    await session.flush()
     return created
 
 
@@ -176,6 +180,9 @@ class EmbeddingService:
 
     async def _generate_mock_embeddings(self, texts: list[str]) -> list[list[float]]:
         """Generate deterministic mock embeddings for testing."""
+        return await asyncio.to_thread(self._mock_vectors, texts)
+
+    def _mock_vectors(self, texts: list[str]) -> list[list[float]]:
         embeddings = []
         for text_content in texts:
             text_hash = hashlib.sha256(text_content.encode()).digest()
@@ -204,26 +211,25 @@ async def create_embeddings_for_chunks(
     chunks: list[DocumentChunk],
     embedding_service: EmbeddingService | None = None,
 ) -> list[ChunkEmbedding]:
-    """Create embeddings for document chunks and store them."""
+    """Embed chunks in batches and add them to the session. The caller commits."""
     service = embedding_service or get_embedding_service()
 
-    texts = [chunk.content for chunk in chunks]
-    embeddings = await service.generate_embeddings(texts)
-
     created: list[ChunkEmbedding] = []
-    for chunk, embedding in zip(chunks, embeddings, strict=True):
-        emb = ChunkEmbedding(
-            chunk_id=chunk.id,
-            embedding=embedding,
-            embedding_model=service.model_name,
-            embedding_dimension=service.dimension,
-        )
-        session.add(emb)
-        created.append(emb)
-
-    await session.commit()
-    for item in created:
-        await session.refresh(item)
+    for start in range(0, len(chunks), EMBEDDING_BATCH_SIZE):
+        batch = chunks[start : start + EMBEDDING_BATCH_SIZE]
+        embeddings = await service.generate_embeddings([c.content for c in batch])
+        items = [
+            ChunkEmbedding(
+                chunk_id=chunk.id,
+                embedding=embedding,
+                embedding_model=service.model_name,
+                embedding_dimension=service.dimension,
+            )
+            for chunk, embedding in zip(batch, embeddings, strict=True)
+        ]
+        session.add_all(items)
+        await session.flush()
+        created.extend(items)
     return created
 
 

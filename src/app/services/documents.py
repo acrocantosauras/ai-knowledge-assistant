@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
+import zipfile
 from pathlib import Path
 from uuid import UUID
 
@@ -16,6 +18,7 @@ from app.db.models.document_chunk import DocumentChunk
 from app.db.models.user import User
 from app.services.rag import (
     ChunkingConfig,
+    chunk_text,
     create_document_chunks,
     create_embeddings_for_chunks,
     get_embedding_service,
@@ -32,10 +35,46 @@ SUPPORTED_EXTENSIONS = {
     ".docx",
 }
 MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024
+# A DOCX is a zip archive; cap what it may expand to before parsing it.
+MAX_DOCX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+# XML is far costlier to parse than embedded images, so it has its own cap.
+MAX_DOCX_XML_BYTES = 10 * 1024 * 1024
+MAX_PDF_PAGES = 500
+MAX_FILENAME_LENGTH = 255  # width of documents.title
+
+
+def _too_large(detail: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=detail
+    )
+
+
+def _clean_text(value: str) -> str:
+    """Remove what PostgreSQL cannot store: NUL and unpaired surrogates."""
+    return value.replace("\x00", "").encode("utf-8", "ignore").decode("utf-8")
+
+
+def _clean_metadata(metadata: dict) -> dict:
+    return {
+        key: _clean_text(value) if isinstance(value, str) else value
+        for key, value in metadata.items()
+    }
 
 
 def _normalize_filename(filename: str) -> str:
-    return Path(filename).name or "upload"
+    name = _clean_text(Path(filename).name) or "upload"
+    if len(name) <= MAX_FILENAME_LENGTH:
+        return name
+    suffix = Path(name).suffix[:20]
+    return name[: MAX_FILENAME_LENGTH - len(suffix)] + suffix
+
+
+def _check_extracted_size(char_count: int) -> None:
+    limit = get_settings().max_extracted_chars
+    if char_count > limit:
+        raise _too_large(
+            f"Document has too much text. Maximum is {limit:,} characters."
+        )
 
 
 def _detect_content_type(filename: str, declared_type: str | None) -> str:
@@ -83,7 +122,14 @@ def _read_text_from_upload(file_bytes: bytes, filename: str) -> str:
             ) from exc
 
         reader = PdfReader(io.BytesIO(file_bytes))
-        pages = [page.extract_text() or "" for page in reader.pages]
+        if len(reader.pages) > MAX_PDF_PAGES:
+            raise _too_large(f"PDF has too many pages. Maximum is {MAX_PDF_PAGES}.")
+        pages = []
+        total_chars = 0
+        for page in reader.pages:
+            pages.append(page.extract_text() or "")
+            total_chars += len(pages[-1])
+            _check_extracted_size(total_chars)  # stop early on huge documents
         return "\n".join(pages)
     if suffix == ".docx":
         try:
@@ -93,6 +139,17 @@ def _read_text_from_upload(file_bytes: bytes, filename: str) -> str:
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="DOCX support is unavailable in this environment.",
             ) from exc
+
+        with zipfile.ZipFile(io.BytesIO(file_bytes)) as archive:
+            entries = archive.infolist()
+        expanded = sum(entry.file_size for entry in entries)
+        xml_bytes = sum(
+            entry.file_size
+            for entry in entries
+            if entry.filename.lower().endswith((".xml", ".rels"))
+        )
+        if expanded > MAX_DOCX_UNCOMPRESSED_BYTES or xml_bytes > MAX_DOCX_XML_BYTES:
+            raise _too_large("DOCX file expands to too much data.")
 
         doc = DocxDocument(io.BytesIO(file_bytes))
         return "\n".join(paragraph.text for paragraph in doc.paragraphs)
@@ -174,6 +231,34 @@ def extract_text_metadata(text: str) -> dict:
     }
 
 
+def _extract(file_bytes: bytes, filename: str) -> tuple[str, dict]:
+    """Parse the file. CPU-bound: call it in a worker thread."""
+    try:
+        text = _clean_text(_read_text_from_upload(file_bytes, filename))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Uploaded file could not be parsed.",
+        ) from exc
+    if not text.strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Uploaded file does not contain readable text.",
+        )
+    _check_extracted_size(len(text))
+
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".pdf":
+        return text, {"pdf_metadata": _clean_metadata(extract_pdf_metadata(file_bytes))}
+    if suffix == ".docx":
+        return text, {
+            "docx_metadata": _clean_metadata(extract_docx_metadata(file_bytes))
+        }
+    return text, {"text_metadata": extract_text_metadata(text)}
+
+
 async def upload_document(
     session: AsyncSession,
     user: User,
@@ -199,28 +284,26 @@ async def upload_document(
             detail="Uploaded file is empty.",
         )
 
-    try:
-        text = _read_text_from_upload(file_bytes, file.filename)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Uploaded file could not be parsed.",
-        ) from exc
-    if not text.strip():
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Uploaded file does not contain readable text.",
+    filename = _normalize_filename(file.filename)
+    # Pass the shortened name: it keeps the extension that selects the parser.
+    text, type_metadata = await asyncio.to_thread(_extract, file_bytes, filename)
+
+    settings = get_settings()
+    chunk_config = ChunkingConfig(
+        chunk_size=settings.chunk_size,
+        overlap=settings.chunk_overlap,
+    )
+    chunk_count = len(chunk_text(text, chunk_config.chunk_size, chunk_config.overlap))
+    if chunk_count > settings.max_chunks_per_document:
+        raise _too_large(
+            "Document is too long. Maximum is "
+            f"{settings.max_chunks_per_document:,} sections."
         )
 
     checksum = hashlib.sha256(file_bytes).hexdigest()
     excerpt = text[:200].strip().replace("\n", " ")
 
-    # Extract file-specific metadata
-    filename = _normalize_filename(file.filename)
-    content_type = _detect_content_type(file.filename, file.content_type)
-    suffix = Path(filename).suffix.lower()
+    content_type = _detect_content_type(filename, file.content_type)
 
     file_metadata = {
         "filename": filename,
@@ -228,15 +311,8 @@ async def upload_document(
         "mime_type": content_type,
         "extracted_chars": len(text),
         "excerpt": excerpt,
+        **type_metadata,
     }
-
-    # Add file-type specific metadata
-    if suffix == ".pdf":
-        file_metadata["pdf_metadata"] = extract_pdf_metadata(file_bytes)
-    elif suffix == ".docx":
-        file_metadata["docx_metadata"] = extract_docx_metadata(file_bytes)
-    elif suffix == ".txt":
-        file_metadata["text_metadata"] = extract_text_metadata(text)
 
     doc = Document(
         user_id=user.id,
@@ -252,12 +328,8 @@ async def upload_document(
     session.add(doc)
     await session.flush()
 
-    # Create chunks from the extracted text
-    settings = get_settings()
-    chunk_config = ChunkingConfig(
-        chunk_size=settings.chunk_size,
-        overlap=settings.chunk_overlap,
-    )
+    # Document, chunks and embeddings are saved in one transaction: if any
+    # step fails, the request's session rolls back and nothing is kept.
     chunks = await create_document_chunks(session, doc, text, chunk_config)
 
     # Generate embeddings for chunks
